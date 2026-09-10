@@ -3,6 +3,9 @@ librosa>=0.10
 soundfile>=0.12
 numpy>=1.26
 
+# Reads embedded ID3/tag metadata (title/artist) from audio files
+mutagen>=1.47
+
 # Rekordbox library import (reads the Rekordbox 6/7 master.db)
 pyrekordbox>=0.3
 

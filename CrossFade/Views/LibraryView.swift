@@ -72,22 +72,32 @@ struct LibraryRow: View {
     let track: Track
 
     var body: some View {
-        HStack {
-            VStack(alignment: .leading) {
-                Text(track.title).font(.body)
-                Text(track.artist).font(.caption).foregroundStyle(.secondary)
+        HStack(spacing: 8) {
+            VStack(alignment: .leading, spacing: 1) {
+                Text(track.title)
+                    .font(.body)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                Text(track.artist)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
             }
-            Spacer()
+            .frame(maxWidth: .infinity, alignment: .leading)
+
             if let bpm = track.bpm {
                 Text(String(format: "%.0f", bpm))
                     .font(.caption.monospacedDigit())
-                    .frame(width: 36)
+                    .frame(width: 32, alignment: .trailing)
+                    .fixedSize()
             }
             if let key = track.key {
                 Text(key.description)
                     .font(.caption.monospacedDigit())
                     .padding(.horizontal, 6).padding(.vertical, 2)
                     .background(.quaternary, in: Capsule())
+                    .fixedSize()
             }
             if !track.isAnalyzed {
                 Image(systemName: "waveform.badge.exclamationmark")
@@ -95,6 +105,7 @@ struct LibraryRow: View {
                     .help("Not yet analyzed")
             }
         }
+        .frame(height: 34)
     }
 }
 

@@ -28,7 +28,7 @@ import json
 import sys
 from pathlib import Path
 
-from . import analysis, rekordbox_import, sequencer, vibe
+from . import analysis, metadata, rekordbox_import, sequencer, vibe
 
 AUDIO_EXTENSIONS = {".mp3", ".wav", ".aiff", ".aif", ".flac", ".m4a"}
 _TRACK_CACHE_PATH = Path.home() / "Library" / "Application Support" / "Crossfade" / "track_cache.json"
@@ -75,10 +75,12 @@ def handle_analyze(command: dict) -> dict:
             print(f"warning: failed to analyze {path}: {exc}", file=sys.stderr)
             continue
 
+        tags = metadata.read_tags(str(path))
+
         track = {
             "id": track_id,
-            "title": path.stem,
-            "artist": "Unknown",
+            "title": tags["title"],
+            "artist": tags["artist"],
             "filePath": str(path),
             "bpm": audio_info["bpm"],
             "key": audio_info["key"],

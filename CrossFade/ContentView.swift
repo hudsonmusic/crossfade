@@ -8,6 +8,7 @@ struct ContentView: View {
     var body: some View {
         NavigationSplitView {
             LibraryView()
+                .navigationSplitViewColumnWidth(min: 320, ideal: 380, max: 480)
         } detail: {
             SetlistBuilderView()
         }
