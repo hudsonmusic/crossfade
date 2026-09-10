@@ -110,8 +110,9 @@ enum EngineBridge {
     /// Sends a JSON command to the engine and decodes the JSON response.
     /// `command` is e.g. {"action": "analyze", "paths": [...]}.
     ///
-    /// Runs the actual process spawn + blocking I/O in a detached task so
-    /// it doesn't tie up whatever actor called us (LibraryStore is
+    /// Runs the actual process spawn + blocking I/O on a background
+    /// DispatchQueue (not Task.detached - see comment below) so it
+    /// doesn't tie up whatever actor called us (LibraryStore is
     /// @MainActor - without this, analyzing a folder would freeze the UI
     /// for the entire duration of the Python engine run).
     static func run<Response: Decodable>(
@@ -119,12 +120,28 @@ enum EngineBridge {
         onProgress: (@Sendable (EngineProgress) -> Void)? = nil
     ) async throws -> Response {
         // Serialize on the caller's side: [String: Any] isn't Sendable, so
-        // we can't capture it directly in the detached task's closure below.
-        // Data is Sendable and crosses the boundary cleanly.
+        // we can't capture it directly in the closure below. Data is
+        // Sendable and crosses the boundary cleanly.
         let payload = try JSONSerialization.data(withJSONObject: command)
-        return try await Task.detached(priority: .userInitiated) {
-            try runBlocking(payload: payload, onProgress: onProgress)
-        }.value
+
+        // Deliberately NOT Task.detached: detached tasks still run on
+        // Swift concurrency's small cooperative thread pool, and blocking
+        // that pool (Process.run() + DispatchGroup.wait() inside
+        // runBlocking) can stall the whole concurrency runtime - including
+        // MainActor dispatch - not just this one call. That's what was
+        // actually freezing the UI, even though this looked "async."
+        // DispatchQueue.global is a real, separate OS thread pool with no
+        // such shared-starvation risk, so bridge to it explicitly instead.
+        return try await withCheckedThrowingContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                do {
+                    let result: Response = try runBlocking(payload: payload, onProgress: onProgress)
+                    continuation.resume(returning: result)
+                } catch {
+                    continuation.resume(throwing: error)
+                }
+            }
+        }
     }
 
     private static func runBlocking<Response: Decodable>(
