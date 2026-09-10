@@ -14,11 +14,22 @@ changed across Rekordbox versions before and may again, so check
 pyrekordbox's supported-version list against your installed Rekordbox
 version if this import fails.
 
-NOTE: not yet tested against a real Rekordbox database — this is a
-first-pass integration to fill in once you've got Rekordbox + pyrekordbox
-set up locally.
+PERFORMANCE: the original version of this file read `content.Artist.Name`
+per track. That `.Artist` access is a SQLAlchemy relationship, which
+lazy-loads by firing a separate SQL query *per track* the first time
+it's accessed - for a library of a few thousand tracks against an
+encrypted (SQLCipher) database on a USB drive, that's thousands of extra
+round-trips and easily explains an import taking the better part of an
+hour. Fixed by prefetching all artist names into a plain dict with one
+query up front, then doing a dict lookup per track instead (O(1), no
+SQL). Also switched to streaming progress via `on_track` instead of
+building the whole list silently before returning anything - even once
+fast, a few thousand tracks isn't instant, and the UI should show that
+it's actually moving instead of looking frozen the whole time.
 """
 from __future__ import annotations
+
+from typing import Callable
 
 from .keys import to_camelot
 
@@ -38,21 +49,40 @@ _REKORDBOX_KEY_ID_TO_PITCH_CLASS = {
 }
 
 
-def import_library(database_path: str | None = None) -> list[dict]:
+def import_library(
+    database_path: str | None = None,
+    on_track: Callable[[int, int, dict], None] | None = None,
+) -> list[dict]:
     """Returns a list of track dicts shaped like the `Track` Swift model
-    (see Sources/Crossfade/Models/Track.swift): id, title, artist,
-    file_path, bpm, key, source, duration_seconds. `vibe` is intentionally
-    omitted — Rekordbox doesn't know about it, so the caller (cli.py)
-    should run vibe.py on these files separately (can be done lazily,
-    only for tracks the user actually adds to a setlist, to avoid
-    re-analyzing an entire USB drive up front).
+    (see CrossFade/Models/Track.swift): id, title, artist, file_path,
+    bpm, key, source, duration_seconds. `vibe` is intentionally omitted -
+    Rekordbox doesn't know about it, so the caller (cli.py) should run
+    vibe.py on these files separately (can be done lazily, only for
+    tracks the user actually adds to a setlist, to avoid re-analyzing an
+    entire USB drive up front).
+
+    `on_track(index, total, track_dict)`, if given, is called as each
+    track is read (1-indexed `index`) so the caller can report real
+    progress instead of blocking silently until the whole library loads.
     """
     from pyrekordbox import Rekordbox6Database
 
     db = Rekordbox6Database(db_dir=database_path) if database_path else Rekordbox6Database()
 
+    # One query for all artist names, instead of one lazy-loaded query
+    # per track (see PERFORMANCE note above - this is the actual fix).
+    artist_names: dict = {}
+    try:
+        for artist in db.get_artist():
+            artist_names[artist.ID] = artist.Name
+    except Exception:
+        pass  # fall back to the slower per-row path below if this fails
+
+    contents = list(db.get_content())
+    total = len(contents)
+
     tracks = []
-    for content in db.get_content():
+    for i, content in enumerate(contents):
         key_id = getattr(content, "KeyID", None)
         key = None
         if key_id in _REKORDBOX_KEY_ID_TO_PITCH_CLASS:
@@ -62,16 +92,27 @@ def import_library(database_path: str | None = None) -> list[dict]:
         bpm_raw = getattr(content, "BPM", None)  # Rekordbox stores BPM * 100 as an int
         bpm = (bpm_raw / 100.0) if bpm_raw else None
 
-        tracks.append({
+        artist_id = getattr(content, "ArtistID", None)
+        artist_name = artist_names.get(artist_id) if artist_id is not None else None
+        if artist_name is None:
+            # Not covered by the bulk prefetch (e.g. artist_id missing from
+            # the artist table for some reason) - fall back to the slow
+            # lazy-loaded path rather than silently guessing "Unknown".
+            artist_name = content.Artist.Name if getattr(content, "Artist", None) else "Unknown"
+
+        track = {
             "id": f"rb:{content.ID}",
             "title": content.Title or "Unknown",
-            "artist": (content.Artist.Name if content.Artist else "Unknown"),
+            "artist": artist_name or "Unknown",
             "file_path": content.FolderPath or "",
             "bpm": bpm,
             "key": key,
             "vibe": None,
             "source": "rekordbox",
             "duration_seconds": getattr(content, "Length", None),
-        })
+        }
+        tracks.append(track)
+        if on_track:
+            on_track(i + 1, total, track)
 
     return tracks

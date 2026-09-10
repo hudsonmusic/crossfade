@@ -99,15 +99,21 @@ def handle_analyze(command: dict) -> dict:
 def handle_import_rekordbox(command: dict) -> dict:
     _emit_progress(0, 1, "connecting to Rekordbox library")
     database_path = command.get("database_path")
-    raw_tracks = rekordbox_import.import_library(database_path)
+
+    # Progress streams live from import_library itself now (see its
+    # PERFORMANCE note) rather than only after the whole library has
+    # already loaded - previously the app looked frozen for the entire
+    # import because nothing was reported until raw_tracks was fully built.
+    def report(index: int, total: int, raw: dict) -> None:
+        if index == 1 or index % 25 == 0 or index == total:
+            _emit_progress(index, total, raw.get("title", ""))
+
+    raw_tracks = rekordbox_import.import_library(database_path, on_track=report)
     total = len(raw_tracks)
-    _emit_progress(0, total, f"found {total} tracks")
 
     cache = _load_cache()
     tracks = []
-    for i, raw in enumerate(raw_tracks):
-        if i % 25 == 0:  # per-track progress would spam stderr for a big library
-            _emit_progress(i, total, raw.get("title", ""))
+    for raw in raw_tracks:
         track = {
             "id": raw["id"],
             "title": raw["title"],
