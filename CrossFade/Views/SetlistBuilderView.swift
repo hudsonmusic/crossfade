@@ -5,6 +5,13 @@ struct SetlistBuilderView: View {
     @EnvironmentObject var library: LibraryStore
     @EnvironmentObject var previewStore: PreviewStore
     @State private var isSequencing = false
+    @State private var isDropTargeted = false
+    @State private var nextSuggestions: [Suggestion] = []
+    @State private var isLoadingSuggestions = false
+
+    private var suggestedNextTracks: [Track] {
+        nextSuggestions.compactMap { suggestion in library.tracks.first { $0.id == suggestion.id } }
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -12,7 +19,7 @@ struct SetlistBuilderView: View {
                 ContentUnavailableView(
                     "No tracks yet",
                     systemImage: "music.note.list",
-                    description: Text("Double-click tracks in the library to add them, or auto-sequence your whole pool.")
+                    description: Text("Double-click or drag tracks in from the Library, or auto-sequence your whole pool.")
                 )
             } else {
                 List {
@@ -32,14 +39,50 @@ struct SetlistBuilderView: View {
                                 setlist.remove(entry.track)
                             }
                         }
+                        .listRowSeparator(.hidden)
+                        .listRowInsets(EdgeInsets(top: 3, leading: 10, bottom: 3, trailing: 10))
                     }
                     .onMove { setlist.move(fromOffsets: $0, toOffset: $1) }
                     .onDelete { offsets in
                         for offset in offsets { setlist.remove(setlist.entries[offset].track) }
                     }
                 }
+                .scrollContentBackground(.hidden)
+
+                if !suggestedNextTracks.isEmpty || isLoadingSuggestions {
+                    SuggestNextView(
+                        tracks: suggestedNextTracks,
+                        isLoading: isLoadingSuggestions,
+                        onSelect: { previewStore.selectedTrack = $0 },
+                        onAdd: { track in
+                            setlist.add(track)
+                            Task { await loadSuggestions() }
+                        }
+                    )
+                    .padding(10)
+                }
             }
         }
+        .background(
+            Group {
+                if isDropTargeted {
+                    RoundedRectangle(cornerRadius: 10)
+                        .strokeBorder(Color.accentColor, style: StrokeStyle(lineWidth: 2, dash: [6]))
+                        .padding(6)
+                }
+            }
+        )
+        .dropDestination(for: String.self) { ids, _ in
+            var added = false
+            for id in ids {
+                if let track = library.tracks.first(where: { $0.id == id }) {
+                    setlist.add(track)
+                    added = true
+                }
+            }
+            if added { Task { await loadSuggestions() } }
+            return added
+        } isTargeted: { isDropTargeted = $0 }
         .navigationTitle("Setlist (\(setlist.entries.count))")
         .toolbar {
             ToolbarItem {
@@ -53,8 +96,11 @@ struct SetlistBuilderView: View {
                     }
                 }
                 .disabled(setlist.entries.count < 2 || isSequencing)
-                .help("Reorder the current setlist for the smoothest transitions")
+                .help("Reorder the current setlist so it reads as a journey: builds toward a peak, not just smooth adjacent transitions")
             }
+        }
+        .task(id: setlist.entries.count) {
+            await loadSuggestions()
         }
     }
 
@@ -69,6 +115,56 @@ struct SetlistBuilderView: View {
         let byId = Dictionary(uniqueKeysWithValues: setlist.entries.map { ($0.track.id, $0) })
         setlist.entries = ordered.compactMap { byId[$0] }
     }
+
+    private func loadSuggestions() async {
+        let inSetlist = Set(setlist.entries.map { $0.track.id })
+        let candidates = library.tracks.map { $0.id }.filter { !inSetlist.contains($0) }
+        guard !candidates.isEmpty else {
+            nextSuggestions = []
+            return
+        }
+        isLoadingSuggestions = true
+        defer { isLoadingSuggestions = false }
+        let lastId = setlist.entries.last?.track.id
+        nextSuggestions = await library.suggestNext(after: lastId, candidates: candidates, limit: 3)
+    }
+}
+
+struct SuggestNextView: View {
+    let tracks: [Track]
+    let isLoading: Bool
+    let onSelect: (Track) -> Void
+    let onAdd: (Track) -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Label("Suggested Next", systemImage: "sparkles")
+                    .font(.caption.bold())
+                    .foregroundStyle(.secondary)
+                Spacer()
+                if isLoading { ProgressView().controlSize(.mini) }
+            }
+            ForEach(tracks) { track in
+                HStack(spacing: 6) {
+                    Image(systemName: "circle.fill")
+                        .font(.system(size: 4))
+                        .foregroundStyle(Color.accentColor)
+                    Text(track.title).font(.caption).lineLimit(1)
+                    Text("· \(track.artist)").font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+                    Spacer()
+                    Button("Add") { onAdd(track) }
+                        .buttonStyle(.plain)
+                        .font(.caption2.bold())
+                        .foregroundStyle(Color.accentColor)
+                }
+                .contentShape(Rectangle())
+                .onTapGesture { onSelect(track) }
+            }
+        }
+        .padding(10)
+        .background(Color.accentColor.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
+    }
 }
 
 struct SetlistRow: View {
@@ -82,7 +178,10 @@ struct SetlistRow: View {
                 TransitionBadge(score: transition)
             }
             HStack(spacing: 8) {
-                Text("\(index).").foregroundStyle(.secondary).frame(width: 24, alignment: .trailing)
+                Text("\(index).")
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                    .frame(width: 22, alignment: .trailing)
                 VStack(alignment: .leading, spacing: 1) {
                     Text(entry.track.title).lineLimit(1).truncationMode(.tail)
                     Text(entry.track.artist)
@@ -107,9 +206,14 @@ struct SetlistRow: View {
                         .fixedSize()
                 }
                 if entry.pinned {
-                    Image(systemName: "pin.fill").foregroundStyle(.blue)
+                    Image(systemName: "pin.fill")
+                        .font(.caption)
+                        .foregroundStyle(.blue)
                 }
             }
+            .padding(.vertical, 4)
+            .padding(.horizontal, 6)
+            .background(RoundedRectangle(cornerRadius: 7).fill(Color.primary.opacity(0.035)))
         }
     }
 }
@@ -126,12 +230,15 @@ struct TransitionBadge: View {
     }
 
     var body: some View {
-        HStack(spacing: 4) {
-            Rectangle().fill(color).frame(width: 3)
-            Text("\(score.qualityLabel) · Δ\(String(format: "%.0f", score.bpmDelta)) BPM · key dist \(String(format: "%.1f", score.keyDistance))")
+        HStack(spacing: 5) {
+            Circle().fill(color).frame(width: 6, height: 6)
+            Text(score.qualityLabel)
+                .font(.caption2.bold())
+                .foregroundStyle(color)
+            Text("· Δ\(String(format: "%.0f", score.bpmDelta)) BPM · key dist \(String(format: "%.1f", score.keyDistance))")
                 .font(.caption2)
                 .foregroundStyle(.secondary)
         }
-        .frame(height: 14)
+        .padding(.leading, 4)
     }
 }

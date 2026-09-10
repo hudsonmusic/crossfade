@@ -11,6 +11,22 @@ Commands:
       -> {"tracks": [Track, ...]}  (walks the folder for audio files, runs
          analysis.py + vibe.py on each)
 
+  {"action": "analyze", "files": ["<path>", ...]}
+      -> {"tracks": [Track, ...]}  (same as above, but for an explicit
+         list of files rather than a folder walk - used by drag-and-drop
+         import)
+
+  {"action": "suggest_openers", "track_ids": [...] (optional), "limit": 5}
+      -> {"suggestions": [{"id": ..., "score": ...}, ...]}
+      Ranks tracks (from the cache, or the given pool) by how good an
+      opener each would make. Lower score = better.
+
+  {"action": "suggest_next", "track_ids": [...], "current_track_id": "<id>" (optional), "limit": 5}
+      -> {"suggestions": [{"id": ..., "score": ...}, ...]}
+      Ranks candidate tracks by how well each would follow
+      current_track_id. With no current_track_id, falls back to opener
+      suggestions (an empty setlist has no "next" to follow).
+
   {"action": "import_rekordbox", "database_path": "<path>" (optional)}
       -> {"tracks": [Track, ...]}  (Track.vibe is null here; vibe is
          computed lazily elsewhere once a track is actually used)
@@ -58,8 +74,13 @@ def _emit_progress(current: int, total: int, label: str = "") -> None:
 
 
 def handle_analyze(command: dict) -> dict:
-    folder = Path(command["folder"])
-    files = [p for p in folder.rglob("*") if p.suffix.lower() in AUDIO_EXTENSIONS]
+    if "files" in command:
+        # Explicit file list (e.g. drag-and-dropped from Finder) - no
+        # folder walk, just filter to audio files we know how to read.
+        files = [Path(p) for p in command["files"] if Path(p).suffix.lower() in AUDIO_EXTENSIONS]
+    else:
+        folder = Path(command["folder"])
+        files = [p for p in folder.rglob("*") if p.suffix.lower() in AUDIO_EXTENSIONS]
     total = len(files)
     _emit_progress(0, total, "scanning folder")
 
@@ -147,10 +168,30 @@ def handle_sequence(command: dict) -> dict:
     return {"ordered_track_ids": ordered_ids}
 
 
+def handle_suggest_openers(command: dict) -> dict:
+    cache = _load_cache()
+    track_ids = command.get("track_ids")
+    tracks = [cache[tid] for tid in track_ids if tid in cache] if track_ids is not None else list(cache.values())
+    limit = command.get("limit", 5)
+    return {"suggestions": sequencer.suggest_openers(tracks, limit=limit)}
+
+
+def handle_suggest_next(command: dict) -> dict:
+    cache = _load_cache()
+    track_ids = command.get("track_ids")
+    tracks = [cache[tid] for tid in track_ids if tid in cache] if track_ids is not None else list(cache.values())
+    current_id = command.get("current_track_id")
+    current = cache.get(current_id) if current_id else None
+    limit = command.get("limit", 5)
+    return {"suggestions": sequencer.suggest_next(tracks, current, limit=limit)}
+
+
 _HANDLERS = {
     "analyze": handle_analyze,
     "import_rekordbox": handle_import_rekordbox,
     "sequence": handle_sequence,
+    "suggest_openers": handle_suggest_openers,
+    "suggest_next": handle_suggest_next,
 }
 
 

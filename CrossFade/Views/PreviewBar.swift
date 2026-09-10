@@ -2,8 +2,8 @@ import SwiftUI
 
 /// Persistent bottom player bar: shows whatever track is currently
 /// selected (single-click in the Library or Setlist), with waveform,
-/// play/pause, and a scrubber. Nothing plays until a track is selected -
-/// the bar is simply absent until then.
+/// play/pause, live visualizer, and a scrubber. Nothing plays until a
+/// track is selected - the bar is simply absent until then.
 struct PreviewBar: View {
     @EnvironmentObject var previewStore: PreviewStore
     @StateObject private var player = AudioPlayerService()
@@ -13,19 +13,21 @@ struct PreviewBar: View {
 
     var body: some View {
         if let track = previewStore.selectedTrack {
-            VStack(spacing: 6) {
-                HStack(spacing: 10) {
-                    VStack(alignment: .leading, spacing: 0) {
+            VStack(spacing: 8) {
+                HStack(spacing: 12) {
+                    VStack(alignment: .leading, spacing: 1) {
                         Text(track.title).font(.subheadline.bold()).lineLimit(1)
                         Text(track.artist).font(.caption).foregroundStyle(.secondary).lineLimit(1)
                     }
-                    .frame(width: 220, alignment: .leading)
+                    .frame(width: 200, alignment: .leading)
 
                     Button {
                         player.togglePlayPause()
                     } label: {
                         Image(systemName: player.isPlaying ? "pause.circle.fill" : "play.circle.fill")
-                            .font(.title)
+                            .font(.system(size: 30))
+                            .symbolRenderingMode(.hierarchical)
+                            .foregroundStyle(Color.accentColor)
                     }
                     .buttonStyle(.plain)
                     .disabled(player.loadError != nil)
@@ -52,6 +54,9 @@ struct PreviewBar: View {
                     }
                     .frame(height: 40)
 
+                    VisualizerView(levels: player.levels, isActive: player.isPlaying)
+                        .frame(width: 90, height: 32)
+
                     Text(timeString(player.duration))
                         .font(.caption.monospacedDigit())
                         .foregroundStyle(.secondary)
@@ -67,10 +72,12 @@ struct PreviewBar: View {
                     .buttonStyle(.plain)
                 }
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 8)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
             .background(.bar)
-            .overlay(alignment: .top) { Divider() }
+            .overlay(alignment: .top) {
+                Divider()
+            }
             .task(id: track.id) {
                 await loadTrack(track)
             }

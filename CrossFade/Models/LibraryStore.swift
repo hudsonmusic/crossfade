@@ -11,22 +11,30 @@ struct SequenceResponse: Decodable {
     var orderedTrackIds: [String]
 }
 
+struct Suggestion: Decodable, Identifiable {
+    var id: String
+    var score: Double
+}
+
+struct SuggestResponse: Decodable {
+    var suggestions: [Suggestion]
+}
+
 @MainActor
 final class LibraryStore: ObservableObject {
-    // Deliberately NOT persisted: imported tracks live only in memory for
-    // this run of the app and are gone on quit. (The setlist you build
-    // still persists separately - see SetlistStore - since losing an
-    // in-progress set was the actual original pain point; losing the
-    // whole library on quit is what's wanted here instead.)
-    @Published var tracks: [Track] = []
+    // Persisted so the library survives a quit/relaunch - re-analyzing a
+    // whole USB drive every time you open the app is a non-starter.
+    @Published var tracks: [Track] = [] {
+        didSet { Persistence.save(tracks, to: Persistence.libraryFile) }
+    }
     @Published var isImporting = false
     @Published var importProgress: EngineProgress?
     @Published var lastError: String?
 
     init() {
-        // One-time cleanup: remove any library.json a previous version of
-        // the app already wrote to disk, so it doesn't linger unused.
-        try? FileManager.default.removeItem(at: Persistence.libraryFile)
+        if let saved = Persistence.load([Track].self, from: Persistence.libraryFile) {
+            tracks = saved
+        }
     }
 
     /// Lets the user fix bad/missing metadata in place (folder-import titles
@@ -35,6 +43,13 @@ final class LibraryStore: ObservableObject {
         guard let idx = tracks.firstIndex(where: { $0.id == id }) else { return }
         tracks[idx].title = title
         tracks[idx].artist = artist
+    }
+
+    /// Removes a track from the library. Doesn't touch the setlist -
+    /// tracks already added to a set stay there even if pulled from the
+    /// library later, same as most DJ software.
+    func removeTrack(_ id: String) {
+        tracks.removeAll { $0.id == id }
     }
 
     func importFolder(_ folderPath: String) async {
@@ -47,6 +62,29 @@ final class LibraryStore: ObservableObject {
         do {
             let response: AnalyzeResponse = try await EngineBridge.run(
                 command: ["action": "analyze", "folder": folderPath],
+                onProgress: { [weak self] progress in
+                    Task { @MainActor in self?.importProgress = progress }
+                }
+            )
+            merge(response.tracks)
+        } catch {
+            lastError = error.localizedDescription
+        }
+    }
+
+    /// Analyzes an explicit list of audio files - used for drag-and-drop
+    /// import, where the user dropped specific files rather than a folder.
+    func importFiles(_ paths: [String]) async {
+        guard !paths.isEmpty else { return }
+        isImporting = true
+        importProgress = EngineProgress(current: 0, total: 0, label: "starting…")
+        defer {
+            isImporting = false
+            importProgress = nil
+        }
+        do {
+            let response: AnalyzeResponse = try await EngineBridge.run(
+                command: ["action": "analyze", "files": paths],
                 onProgress: { [weak self] progress in
                     Task { @MainActor in self?.importProgress = progress }
                 }
@@ -95,13 +133,51 @@ final class LibraryStore: ObservableObject {
         }
     }
 
+    /// Ranks a pool of track ids by how good an opener each would make
+    /// (low energy, low percussiveness/density). Pass nil to consider the
+    /// whole library.
+    func suggestOpeners(trackIds: [String]? = nil, limit: Int = 5) async -> [Suggestion] {
+        do {
+            var command: [String: Any] = ["action": "suggest_openers", "limit": limit]
+            if let trackIds { command["track_ids"] = trackIds }
+            let response: SuggestResponse = try await EngineBridge.run(command: command)
+            return response.suggestions
+        } catch {
+            lastError = error.localizedDescription
+            return []
+        }
+    }
+
+    /// Ranks a pool of candidate ids by how well each would follow
+    /// `currentTrackId` (the last track in the setlist). Pass nil to get
+    /// opener suggestions instead - useful when the setlist is empty.
+    func suggestNext(after currentTrackId: String?, candidates: [String], limit: Int = 5) async -> [Suggestion] {
+        guard !candidates.isEmpty else { return [] }
+        do {
+            var command: [String: Any] = ["action": "suggest_next", "track_ids": candidates, "limit": limit]
+            if let currentTrackId { command["current_track_id"] = currentTrackId }
+            let response: SuggestResponse = try await EngineBridge.run(command: command)
+            return response.suggestions
+        } catch {
+            lastError = error.localizedDescription
+            return []
+        }
+    }
+
     private func merge(_ newTracks: [Track]) {
+        // Built up locally and assigned once - assigning `tracks`
+        // per-track here would fire the didSet (disk save) and any
+        // SwiftUI .task(id: tracks.count) observers once per track,
+        // which is exactly the kind of per-item overhead that made
+        // Rekordbox imports painfully slow before.
+        var updated = tracks
         for track in newTracks {
-            if let idx = tracks.firstIndex(where: { $0.id == track.id }) {
-                tracks[idx] = track
+            if let idx = updated.firstIndex(where: { $0.id == track.id }) {
+                updated[idx] = track
             } else {
-                tracks.append(track)
+                updated.append(track)
             }
         }
+        tracks = updated
     }
 }

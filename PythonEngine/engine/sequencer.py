@@ -1,12 +1,31 @@
-"""Auto-sequencing: order a pool of analyzed tracks for the smoothest set.
+"""Auto-sequencing: order a pool of analyzed tracks into a set that reads
+as a journey, not just a chain of locally-smooth transitions.
 
-Approach: build a complete graph where every pair of tracks has an edge
-weight = transition cost (lower is smoother), then find a low-cost
-Hamiltonian path through it. This is a variant of the Traveling Salesman
-Problem — NP-hard in general, but at DJ-set scale (tens of tracks, not
-thousands) a greedy nearest-neighbor construction followed by 2-opt local
-improvement gets close to optimal in well under a second, which is all we
-need here.
+Two things are being optimized together:
+
+1. **Local transition quality** - adjacent tracks should mix well
+   (BPM/key/vibe compatibility). This alone is what the original version
+   of this file did: build a complete graph where every pair of tracks
+   has an edge weight = transition cost, then find a low-cost
+   Hamiltonian path (greedy nearest-neighbor + 2-opt local search).
+
+2. **The set's overall arc** - a DJ set isn't just a sequence of okay
+   transitions, it has a shape: it opens warmer/lower-energy, builds
+   through the middle, peaks late, and often eases slightly at the very
+   close. A purely locally-smooth ordering has no concept of this and
+   can easily front-load high energy or wander without direction. Fixed
+   by adding a second cost term: how far each track's energy is from a
+   *target* energy for its position in the set (see _target_energy),
+   blended into the same cost function 2-opt already optimizes. A 2-opt
+   segment reversal changes which tracks land in which positions, so
+   this term steers the search toward good arcs without needing a
+   separate optimization pass.
+
+This is still a heuristic, not a "correct" answer - what a good arc looks
+like is genuinely genre/crowd/venue dependent. The target curve below is
+a reasonable general-purpose default (build-to-a-late-peak, slight
+cooldown at the very end); it's the thing most worth tuning by ear once
+you've run real sets through this.
 
 Pinned tracks (user has locked a track to a specific position, e.g. "open
 with this one") are handled by fixing those positions after construction
@@ -16,6 +35,75 @@ and only optimizing the order of the remaining tracks around them — see
 from __future__ import annotations
 
 import math
+import random
+
+# How much the set's overall energy arc matters relative to local
+# transition smoothness. 0 = pure local smoothness (old behavior), higher
+# = more willing to accept a slightly rougher individual transition to
+# keep the set's shape on-arc. Arbitrary starting point, worth tuning by
+# ear against real sets.
+_ARC_WEIGHT = 1.8
+
+# How much slack near-best candidates get before "pick the strict best"
+# becomes "pick randomly among the ones that are close enough to best".
+# 0 = fully deterministic (old behavior, same input always -> same set).
+# Applied during construction (nearest-neighbor start/steps) and during
+# 2-opt's search order, so re-running Auto-Sequence on the same pool
+# gives a different, still-good, journey each time - useful for browsing
+# a few options rather than being stuck with whatever the optimizer
+# happened to find first.
+_RANDOM_SLACK = 0.12
+
+
+def _pick_near_best(candidates: list, cost_fn) -> object:
+    """Picks randomly among candidates whose cost is within _RANDOM_SLACK
+    of the best cost found, rather than always the single strict best.
+    Falls back to the strict best when there's only one candidate.
+    """
+    if len(candidates) == 1:
+        return candidates[0]
+    scored = [(cost_fn(c), c) for c in candidates]
+    best_cost = min(cost for cost, _ in scored)
+    tolerance = best_cost * _RANDOM_SLACK + 1e-6
+    near_best = [c for cost, c in scored if cost <= best_cost + tolerance]
+    return random.choice(near_best)
+
+
+def _target_energy(fraction: float) -> float:
+    """Target energy (0..1) for a track at this fractional position
+    (0 = opener, 1 = closer) in the set. Builds steadily to a peak around
+    80% through, then eases off slightly for the close - a common shape
+    for a warm-up-to-peak-time set. Not the only valid shape (a straight
+    peak-to-the-end set is also common), but a reasonable default.
+    """
+    if fraction <= 0.8:
+        return 0.3 + 0.6 * (fraction / 0.8)
+    return 0.9 - 0.2 * ((fraction - 0.8) / 0.2)
+
+
+def _track_energy(track: dict) -> float | None:
+    vibe = track.get("vibe")
+    return vibe["energy"] if vibe else None
+
+
+def _arc_cost(order: list[int], tracks: list[dict]) -> float:
+    """Sum of |actual energy - target energy for that slot| across the
+    whole ordering. Tracks with no vibe data (e.g. Rekordbox imports that
+    haven't been locally analyzed) contribute 0 - they're scored purely
+    on local transition cost instead, same as _transition_cost already
+    does for missing vibe data.
+    """
+    n = len(order)
+    if n <= 1:
+        return 0.0
+    total = 0.0
+    for position, track_index in enumerate(order):
+        energy = _track_energy(tracks[track_index])
+        if energy is None:
+            continue
+        fraction = position / (n - 1)
+        total += abs(energy - _target_energy(fraction))
+    return total
 
 
 def _transition_cost(a: dict, b: dict) -> float:
@@ -51,25 +139,44 @@ def _vibe_distance(vibe_a: dict, vibe_b: dict) -> float:
     return math.sqrt(sum((vibe_a[k] - vibe_b[k]) ** 2 for k in keys))
 
 
+def _path_cost(order: list[int], tracks: list[dict]) -> float:
+    """Local transition smoothness + arc-shape cost, combined - this is
+    the single objective both construction and 2-opt improvement optimize.
+    """
+    local = sum(_transition_cost(tracks[order[i]], tracks[order[i + 1]]) for i in range(len(order) - 1))
+    return local + _ARC_WEIGHT * _arc_cost(order, tracks)
+
+
 def _nearest_neighbor_order(tracks: list[dict]) -> list[int]:
-    """Returns an index ordering. Starts from the track whose cheapest
-    outbound edge is highest (a reasonable heuristic for "hardest to place,
-    place it first while options are open")."""
+    """Returns an index ordering to seed 2-opt from. Starts with whichever
+    track has the lowest energy (a reasonable opener on its own, before
+    arc-shaping refines things further), falling back to the old "hardest
+    to place" heuristic for tracks with no energy data.
+    """
     n = len(tracks)
     if n <= 2:
         return list(range(n))
 
     unvisited = set(range(n))
-    start = max(
-        unvisited,
-        key=lambda i: min(_transition_cost(tracks[i], tracks[j]) for j in unvisited if j != i),
-    )
+    energies = {i: _track_energy(tracks[i]) for i in unvisited}
+    known_energy = [i for i in unvisited if energies[i] is not None]
+    if known_energy:
+        # Pick among the lowest-energy tracks (not just the single
+        # lowest) so there's more than one plausible opener to land on.
+        start = _pick_near_best(known_energy, lambda i: energies[i])
+    else:
+        candidates = list(unvisited)
+        start = _pick_near_best(
+            candidates,
+            lambda i: -min(_transition_cost(tracks[i], tracks[j]) for j in unvisited if j != i),
+        )
     order = [start]
     unvisited.remove(start)
 
     while unvisited:
         last = order[-1]
-        nxt = min(unvisited, key=lambda j: _transition_cost(tracks[last], tracks[j]))
+        candidates = list(unvisited)
+        nxt = _pick_near_best(candidates, lambda j: _transition_cost(tracks[last], tracks[j]))
         order.append(nxt)
         unvisited.remove(nxt)
 
@@ -78,21 +185,24 @@ def _nearest_neighbor_order(tracks: list[dict]) -> list[int]:
 
 def _two_opt(order: list[int], tracks: list[dict], max_iterations: int = 200) -> list[int]:
     """Local search: repeatedly reverse sub-segments if doing so reduces
-    total path cost, until no improving move is found or max_iterations hit."""
-    def path_cost(o: list[int]) -> float:
-        return sum(_transition_cost(tracks[o[i]], tracks[o[i + 1]]) for i in range(len(o) - 1))
-
+    total path cost (local transitions + arc shape), until no improving
+    move is found or max_iterations is hit.
+    """
     improved = True
     iterations = 0
     while improved and iterations < max_iterations:
         improved = False
         iterations += 1
-        for i in range(1, len(order) - 1):
-            for j in range(i + 1, len(order)):
-                candidate = order[:i] + order[i:j + 1][::-1] + order[j + 1:]
-                if path_cost(candidate) < path_cost(order) - 1e-9:
-                    order = candidate
-                    improved = True
+        current_cost = _path_cost(order, tracks)
+        pairs = [(i, j) for i in range(1, len(order) - 1) for j in range(i + 1, len(order))]
+        random.shuffle(pairs)
+        for i, j in pairs:
+            candidate = order[:i] + order[i:j + 1][::-1] + order[j + 1:]
+            candidate_cost = _path_cost(candidate, tracks)
+            if candidate_cost < current_cost - 1e-9:
+                order = candidate
+                current_cost = candidate_cost
+                improved = True
     return order
 
 
@@ -125,8 +235,9 @@ def sequence(tracks: list[dict], pinned: dict[str, int] | None = None) -> list[s
         return [tracks[i]["id"] for i in order]
 
     # With pins: place pinned tracks at their fixed slots, then greedily
-    # thread the unpinned tracks into the remaining slots in an order that
-    # keeps each insertion cheap relative to its slot's neighbors.
+    # thread the unpinned tracks into the remaining slots - each pick
+    # balances "smooth from the previous track" against "roughly the
+    # right energy for how far into the set this slot is."
     result: list[str | None] = [None] * n
     for track_id, index in pinned.items():
         if 0 <= index < n:
@@ -138,11 +249,59 @@ def sequence(tracks: list[dict], pinned: dict[str, int] | None = None) -> list[s
             continue
         prev_id = result[slot - 1] if slot > 0 else None
         prev_track = id_to_track.get(prev_id) if prev_id else None
-        if prev_track:
-            best = min(remaining, key=lambda t: _transition_cost(prev_track, t))
-        else:
-            best = remaining[0]
+        target = _target_energy(slot / (n - 1)) if n > 1 else 0.5
+
+        def score(t: dict) -> float:
+            local = _transition_cost(prev_track, t) if prev_track else 0.0
+            energy = _track_energy(t)
+            arc = abs(energy - target) if energy is not None else 0.0
+            return local + _ARC_WEIGHT * arc
+
+        best = _pick_near_best(remaining, score)
         result[slot] = best["id"]
         remaining.remove(best)
 
     return [tid for tid in result if tid is not None]
+
+
+def suggest_openers(tracks: list[dict], limit: int = 5) -> list[dict]:
+    """Ranks a pool by how good an opener each track would be: low-ish
+    energy (matches _target_energy(0)), low percussiveness/density (not
+    a peak-time banger), and a bit of brightness is fine (openers are
+    often warm, not necessarily dark). Ties broken by lowest BPM.
+
+    Returns [{"id": ..., "score": ...}, ...] best-first (lower score =
+    better opener), truncated to `limit`. Tracks with no vibe data are
+    skipped - there's nothing to judge an opener on without it.
+    """
+    open_target = _target_energy(0.0)
+    scored = []
+    for t in tracks:
+        vibe = t.get("vibe")
+        if not vibe:
+            continue
+        cost = (
+            abs(vibe["energy"] - open_target) * 1.0
+            + max(0.0, vibe["percussiveness"] - 0.35) * 0.6
+            + max(0.0, vibe["density"] - 0.4) * 0.4
+        )
+        scored.append((cost, t))
+    scored.sort(key=lambda pair: (pair[0], (pair[1].get("bpm") or 999)))
+    return [{"id": t["id"], "score": cost} for cost, t in scored[:limit]]
+
+
+def suggest_next(tracks: list[dict], current: dict | None, limit: int = 5) -> list[dict]:
+    """Ranks a pool of candidate tracks by how well each would follow
+    `current` (the last track currently in the setlist, or None for "the
+    setlist is empty, suggest an opener instead"). Pure local transition
+    cost - no arc term, since a single suggestion doesn't know where in
+    the eventual set it will land.
+
+    Returns [{"id": ..., "score": ...}, ...] best-first, truncated to
+    `limit`.
+    """
+    if current is None:
+        return suggest_openers(tracks, limit=limit)
+    scored = [(_transition_cost(current, t), t) for t in tracks if t["id"] != current.get("id")]
+    scored.sort(key=lambda pair: pair[0])
+    return [{"id": t["id"], "score": cost} for cost, t in scored[:limit]]
