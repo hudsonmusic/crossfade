@@ -15,3 +15,8 @@ PythonEngine/**/__pycache__/
 # Sample audio (keep the README, ignore actual audio files)
 SampleData/*
 !SampleData/README.md
+
+# Xcode
+xcuserdata/
+*.xcworkspace/xcuserdata/
+DerivedData/
