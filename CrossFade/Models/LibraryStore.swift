@@ -13,17 +13,20 @@ struct SequenceResponse: Decodable {
 
 @MainActor
 final class LibraryStore: ObservableObject {
-    @Published var tracks: [Track] = [] {
-        didSet { Persistence.save(tracks, to: Persistence.libraryFile) }
-    }
+    // Deliberately NOT persisted: imported tracks live only in memory for
+    // this run of the app and are gone on quit. (The setlist you build
+    // still persists separately - see SetlistStore - since losing an
+    // in-progress set was the actual original pain point; losing the
+    // whole library on quit is what's wanted here instead.)
+    @Published var tracks: [Track] = []
     @Published var isImporting = false
     @Published var importProgress: EngineProgress?
     @Published var lastError: String?
 
     init() {
-        if let saved = Persistence.load([Track].self, from: Persistence.libraryFile) {
-            tracks = saved
-        }
+        // One-time cleanup: remove any library.json a previous version of
+        // the app already wrote to disk, so it doesn't linger unused.
+        try? FileManager.default.removeItem(at: Persistence.libraryFile)
     }
 
     /// Lets the user fix bad/missing metadata in place (folder-import titles
