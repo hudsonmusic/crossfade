@@ -17,7 +17,7 @@ import Foundation
 ///    actual app — Xcode won't do this for you automatically.
 /// 2. **Dev-mode fallback** — if no bundled binary is found (e.g. you
 ///    haven't run the build script yet), falls back to invoking
-///    `PythonEngine/engine/cli.py` via the dev venv's `python3`, same as
+///    `PythonEngine/run_engine.py` via the dev venv's `python3`, same as
 ///    before. Lets you iterate on the Python code without rebuilding the
 ///    binary every time.
 enum EngineBridge {
@@ -64,8 +64,14 @@ enum EngineBridge {
             }
         }
 
-        // 2. Dev-mode fallback: venv python3 + cli.py directly from source.
-        let cliPath = repoRoot.appendingPathComponent("PythonEngine/engine/cli.py")
+        // 2. Dev-mode fallback: venv python3 + run_engine.py from source.
+        // (run_engine.py, not engine/cli.py directly - cli.py uses relative
+        // imports that only resolve with proper package context; running it
+        // as a bare script fails with "attempted relative import with no
+        // known parent package". run_engine.py sits next to the `engine`
+        // package so Python's automatic sys.path[0] insertion makes the
+        // import work regardless of cwd.)
+        let cliPath = repoRoot.appendingPathComponent("PythonEngine/run_engine.py")
         guard FileManager.default.fileExists(atPath: cliPath.path) else { return nil }
 
         let venvPython = repoRoot.appendingPathComponent("PythonEngine/.venv/bin/python3")
