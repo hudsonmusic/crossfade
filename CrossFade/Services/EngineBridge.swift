@@ -20,6 +20,31 @@ import Foundation
 ///    `PythonEngine/run_engine.py` via the dev venv's `python3`, same as
 ///    before. Lets you iterate on the Python code without rebuilding the
 ///    binary every time.
+/// One progress update from a running engine command, parsed from a
+/// "PROGRESS <current>/<total> <label>" line the engine writes to stderr
+/// as it works (see PythonEngine/engine/cli.py's _emit_progress).
+struct EngineProgress: Sendable {
+    var current: Int
+    var total: Int
+    var label: String
+
+    var fraction: Double {
+        guard total > 0 else { return 0 }
+        return Double(current) / Double(total)
+    }
+
+    static func parse(_ line: String) -> EngineProgress? {
+        guard line.hasPrefix("PROGRESS ") else { return nil }
+        let rest = line.dropFirst("PROGRESS ".count)
+        let parts = rest.split(separator: " ", maxSplits: 1)
+        guard let first = parts.first else { return nil }
+        let counts = first.split(separator: "/")
+        guard counts.count == 2, let current = Int(counts[0]), let total = Int(counts[1]) else { return nil }
+        let label = parts.count > 1 ? String(parts[1]) : ""
+        return EngineProgress(current: current, total: total, label: label)
+    }
+}
+
 enum EngineBridge {
     enum EngineError: Error, LocalizedError {
         case engineNotFound
@@ -84,7 +109,28 @@ enum EngineBridge {
 
     /// Sends a JSON command to the engine and decodes the JSON response.
     /// `command` is e.g. {"action": "analyze", "paths": [...]}.
-    static func run<Response: Decodable>(command: [String: Any]) async throws -> Response {
+    ///
+    /// Runs the actual process spawn + blocking I/O in a detached task so
+    /// it doesn't tie up whatever actor called us (LibraryStore is
+    /// @MainActor - without this, analyzing a folder would freeze the UI
+    /// for the entire duration of the Python engine run).
+    static func run<Response: Decodable>(
+        command: [String: Any],
+        onProgress: (@Sendable (EngineProgress) -> Void)? = nil
+    ) async throws -> Response {
+        // Serialize on the caller's side: [String: Any] isn't Sendable, so
+        // we can't capture it directly in the detached task's closure below.
+        // Data is Sendable and crosses the boundary cleanly.
+        let payload = try JSONSerialization.data(withJSONObject: command)
+        return try await Task.detached(priority: .userInitiated) {
+            try runBlocking(payload: payload, onProgress: onProgress)
+        }.value
+    }
+
+    private static func runBlocking<Response: Decodable>(
+        payload: Data,
+        onProgress: (@Sendable (EngineProgress) -> Void)?
+    ) throws -> Response {
         guard let invocation = resolveInvocation() else {
             throw EngineError.engineNotFound
         }
@@ -109,12 +155,43 @@ enum EngineBridge {
 
         try process.run()
 
-        let payload = try JSONSerialization.data(withJSONObject: command)
         stdin.fileHandleForWriting.write(payload)
         stdin.fileHandleForWriting.closeFile()
 
-        let outData = stdout.fileHandleForReading.readDataToEndOfFile()
-        let errData = stderr.fileHandleForReading.readDataToEndOfFile()
+        // Read stdout and stderr concurrently, not sequentially: if the
+        // child writes enough to stderr to fill the OS pipe buffer while
+        // we're still blocked reading stdout to EOF, the child blocks on
+        // its stderr write and we deadlock waiting for stdout to close.
+        let group = DispatchGroup()
+        var outData = Data()
+        var errData = Data()
+        group.enter()
+        DispatchQueue.global(qos: .userInitiated).async {
+            outData = stdout.fileHandleForReading.readDataToEndOfFile()
+            group.leave()
+        }
+        group.enter()
+        DispatchQueue.global(qos: .userInitiated).async {
+            let handle = stderr.fileHandleForReading
+            var buffer = Data()
+            while true {
+                let chunk = handle.availableData
+                if chunk.isEmpty { break } // EOF: process closed stderr
+                buffer.append(chunk)
+                errData.append(chunk)
+                while let newlineIndex = buffer.firstIndex(of: 0x0A) {
+                    let lineData = buffer[buffer.startIndex..<newlineIndex]
+                    buffer.removeSubrange(buffer.startIndex...newlineIndex)
+                    if let line = String(data: lineData, encoding: .utf8),
+                       let progress = EngineProgress.parse(line) {
+                        onProgress?(progress)
+                    }
+                }
+            }
+            group.leave()
+        }
+        group.wait()
+
         process.waitUntilExit()
 
         guard process.terminationStatus == 0 else {
@@ -123,7 +200,12 @@ enum EngineBridge {
         }
 
         do {
-            return try JSONDecoder().decode(Response.self, from: outData)
+            let decoder = JSONDecoder()
+            // Python emits snake_case (is_major, ordered_track_ids, ...);
+            // Swift models are camelCase. Converting here means individual
+            // model types don't need explicit CodingKeys just to match.
+            decoder.keyDecodingStrategy = .convertFromSnakeCase
+            return try decoder.decode(Response.self, from: outData)
         } catch {
             throw EngineError.decodingFailed(error)
         }

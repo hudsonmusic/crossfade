@@ -49,13 +49,24 @@ def _track_id_for_path(path: Path) -> str:
     return f"file:{path.resolve()}"
 
 
+def _emit_progress(current: int, total: int, label: str = "") -> None:
+    """One line on stderr, read incrementally by EngineBridge.swift and
+    surfaced in the UI as a progress bar. Deliberately NOT on stdout -
+    stdout is reserved for the single final JSON result.
+    """
+    print(f"PROGRESS {current}/{total} {label}", file=sys.stderr, flush=True)
+
+
 def handle_analyze(command: dict) -> dict:
     folder = Path(command["folder"])
     files = [p for p in folder.rglob("*") if p.suffix.lower() in AUDIO_EXTENSIONS]
+    total = len(files)
+    _emit_progress(0, total, "scanning folder")
 
     cache = _load_cache()
     tracks = []
-    for path in files:
+    for i, path in enumerate(files):
+        _emit_progress(i, total, path.name)
         track_id = _track_id_for_path(path)
         try:
             audio_info = analysis.analyze_file(str(path))
@@ -78,17 +89,23 @@ def handle_analyze(command: dict) -> dict:
         tracks.append(track)
         cache[track_id] = track
 
+    _emit_progress(total, total, "done")
     _save_cache(cache)
     return {"tracks": tracks}
 
 
 def handle_import_rekordbox(command: dict) -> dict:
+    _emit_progress(0, 1, "connecting to Rekordbox library")
     database_path = command.get("database_path")
     raw_tracks = rekordbox_import.import_library(database_path)
+    total = len(raw_tracks)
+    _emit_progress(0, total, f"found {total} tracks")
 
     cache = _load_cache()
     tracks = []
-    for raw in raw_tracks:
+    for i, raw in enumerate(raw_tracks):
+        if i % 25 == 0:  # per-track progress would spam stderr for a big library
+            _emit_progress(i, total, raw.get("title", ""))
         track = {
             "id": raw["id"],
             "title": raw["title"],
@@ -103,6 +120,7 @@ def handle_import_rekordbox(command: dict) -> dict:
         tracks.append(track)
         cache[track["id"]] = track
 
+    _emit_progress(total, total, "done")
     _save_cache(cache)
     return {"tracks": tracks}
 

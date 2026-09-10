@@ -6,27 +6,32 @@ struct AnalyzeResponse: Decodable {
 }
 
 struct SequenceResponse: Decodable {
+    // No explicit CodingKeys: EngineBridge's decoder uses .convertFromSnakeCase,
+    // which maps the engine's "ordered_track_ids" to this property automatically.
     var orderedTrackIds: [String]
-
-    enum CodingKeys: String, CodingKey {
-        case orderedTrackIds = "ordered_track_ids"
-    }
 }
 
 @MainActor
 final class LibraryStore: ObservableObject {
     @Published var tracks: [Track] = []
     @Published var isImporting = false
+    @Published var importProgress: EngineProgress?
     @Published var lastError: String?
 
     func importFolder(_ folderPath: String) async {
         isImporting = true
-        defer { isImporting = false }
+        importProgress = EngineProgress(current: 0, total: 0, label: "starting…")
+        defer {
+            isImporting = false
+            importProgress = nil
+        }
         do {
-            let response: AnalyzeResponse = try await EngineBridge.run(command: [
-                "action": "analyze",
-                "folder": folderPath
-            ])
+            let response: AnalyzeResponse = try await EngineBridge.run(
+                command: ["action": "analyze", "folder": folderPath],
+                onProgress: { [weak self] progress in
+                    Task { @MainActor in self?.importProgress = progress }
+                }
+            )
             merge(response.tracks)
         } catch {
             lastError = error.localizedDescription
@@ -35,11 +40,20 @@ final class LibraryStore: ObservableObject {
 
     func importRekordbox(databasePath: String? = nil) async {
         isImporting = true
-        defer { isImporting = false }
+        importProgress = EngineProgress(current: 0, total: 0, label: "starting…")
+        defer {
+            isImporting = false
+            importProgress = nil
+        }
         do {
             var command: [String: Any] = ["action": "import_rekordbox"]
             if let databasePath { command["database_path"] = databasePath }
-            let response: AnalyzeResponse = try await EngineBridge.run(command: command)
+            let response: AnalyzeResponse = try await EngineBridge.run(
+                command: command,
+                onProgress: { [weak self] progress in
+                    Task { @MainActor in self?.importProgress = progress }
+                }
+            )
             merge(response.tracks)
         } catch {
             lastError = error.localizedDescription

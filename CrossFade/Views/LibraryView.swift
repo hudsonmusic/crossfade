@@ -39,7 +39,8 @@ struct LibraryView: View {
             .padding(8)
 
             if library.isImporting {
-                ProgressView("Analyzing…").padding()
+                ImportProgressView(progress: library.importProgress)
+                    .padding(8)
             }
 
             List(filteredSorted) { track in
@@ -92,6 +93,29 @@ struct LibraryRow: View {
                 Image(systemName: "waveform.badge.exclamationmark")
                     .foregroundStyle(.orange)
                     .help("Not yet analyzed")
+            }
+        }
+    }
+}
+
+
+struct ImportProgressView: View {
+    let progress: EngineProgress?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            if let progress, progress.total > 0 {
+                ProgressView(value: progress.fraction)
+                Text("\(progress.current)/\(progress.total) - \(progress.label)")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            } else {
+                ProgressView()
+                Text(progress?.label ?? "Starting…")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
         }
     }
