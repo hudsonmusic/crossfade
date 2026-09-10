@@ -1,0 +1,17 @@
+# Swift
+.build/
+.swiftpm/
+*.xcodeproj/xcuserdata/
+DerivedData/
+
+# Python
+PythonEngine/.venv/
+PythonEngine/**/__pycache__/
+*.pyc
+
+# macOS
+.DS_Store
+
+# Sample audio (keep the README, ignore actual audio files)
+SampleData/*
+!SampleData/README.md

@@ -1,0 +1,148 @@
+#!/usr/bin/env python3
+"""Single entry point the Swift app calls (see Sources/Crossfade/Services/EngineBridge.swift).
+
+Protocol: one JSON object on stdin, one JSON object on stdout, process
+exits after handling one command. Keeping this the only surface Swift
+talks to means everything else in engine/ is free to change without
+touching the Swift side.
+
+Commands:
+  {"action": "analyze", "folder": "<path>"}
+      -> {"tracks": [Track, ...]}  (walks the folder for audio files, runs
+         analysis.py + vibe.py on each)
+
+  {"action": "import_rekordbox", "database_path": "<path>" (optional)}
+      -> {"tracks": [Track, ...]}  (Track.vibe is null here; vibe is
+         computed lazily elsewhere once a track is actually used)
+
+  {"action": "sequence", "track_ids": [...], "pinned": {"<id>": <index>}}
+      -> {"ordered_track_ids": [...]}
+      Looks up track data from a local cache written by prior
+      analyze/import_rekordbox calls (see _TRACK_CACHE_PATH) so the
+      Swift side doesn't need to resend full track payloads for
+      sequencing.
+"""
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+
+from . import analysis, rekordbox_import, sequencer, vibe
+
+AUDIO_EXTENSIONS = {".mp3", ".wav", ".aiff", ".aif", ".flac", ".m4a"}
+_TRACK_CACHE_PATH = Path.home() / "Library" / "Application Support" / "Crossfade" / "track_cache.json"
+
+
+def _load_cache() -> dict:
+    if _TRACK_CACHE_PATH.exists():
+        return json.loads(_TRACK_CACHE_PATH.read_text())
+    return {}
+
+
+def _save_cache(cache: dict) -> None:
+    _TRACK_CACHE_PATH.parent.mkdir(parents=True, exist_ok=True)
+    _TRACK_CACHE_PATH.write_text(json.dumps(cache))
+
+
+def _track_id_for_path(path: Path) -> str:
+    return f"file:{path.resolve()}"
+
+
+def handle_analyze(command: dict) -> dict:
+    folder = Path(command["folder"])
+    files = [p for p in folder.rglob("*") if p.suffix.lower() in AUDIO_EXTENSIONS]
+
+    cache = _load_cache()
+    tracks = []
+    for path in files:
+        track_id = _track_id_for_path(path)
+        try:
+            audio_info = analysis.analyze_file(str(path))
+            vibe_info = vibe.extract_vibe(str(path))
+        except Exception as exc:  # noqa: BLE001 - one bad file shouldn't kill the batch
+            print(f"warning: failed to analyze {path}: {exc}", file=sys.stderr)
+            continue
+
+        track = {
+            "id": track_id,
+            "title": path.stem,
+            "artist": "Unknown",
+            "filePath": str(path),
+            "bpm": audio_info["bpm"],
+            "key": audio_info["key"],
+            "vibe": vibe_info,
+            "source": "analyzedLocally",
+            "durationSeconds": audio_info["duration_seconds"],
+        }
+        tracks.append(track)
+        cache[track_id] = track
+
+    _save_cache(cache)
+    return {"tracks": tracks}
+
+
+def handle_import_rekordbox(command: dict) -> dict:
+    database_path = command.get("database_path")
+    raw_tracks = rekordbox_import.import_library(database_path)
+
+    cache = _load_cache()
+    tracks = []
+    for raw in raw_tracks:
+        track = {
+            "id": raw["id"],
+            "title": raw["title"],
+            "artist": raw["artist"],
+            "filePath": raw["file_path"],
+            "bpm": raw["bpm"],
+            "key": raw["key"],
+            "vibe": None,
+            "source": "rekordbox",
+            "durationSeconds": raw["duration_seconds"],
+        }
+        tracks.append(track)
+        cache[track["id"]] = track
+
+    _save_cache(cache)
+    return {"tracks": tracks}
+
+
+def handle_sequence(command: dict) -> dict:
+    cache = _load_cache()
+    track_ids = command["track_ids"]
+    tracks = [cache[tid] for tid in track_ids if tid in cache]
+
+    missing = set(track_ids) - {t["id"] for t in tracks}
+    if missing:
+        print(f"warning: {len(missing)} track(s) missing from cache, excluded from sequencing", file=sys.stderr)
+
+    pinned = command.get("pinned", {})
+    ordered_ids = sequencer.sequence(tracks, pinned=pinned)
+    return {"ordered_track_ids": ordered_ids}
+
+
+_HANDLERS = {
+    "analyze": handle_analyze,
+    "import_rekordbox": handle_import_rekordbox,
+    "sequence": handle_sequence,
+}
+
+
+def main() -> None:
+    raw_input = sys.stdin.read()
+    try:
+        command = json.loads(raw_input)
+        action = command.get("action")
+        handler = _HANDLERS.get(action)
+        if handler is None:
+            raise ValueError(f"unknown action: {action!r}")
+        result = handler(command)
+    except Exception as exc:  # noqa: BLE001 - surface all errors to stderr with nonzero exit
+        print(f"error: {exc}", file=sys.stderr)
+        sys.exit(1)
+
+    json.dump(result, sys.stdout)
+
+
+if __name__ == "__main__":
+    main()
