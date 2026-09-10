@@ -1,5 +1,6 @@
 import SwiftUI
 import AppKit
+import UniformTypeIdentifiers
 
 struct ContentView: View {
     @EnvironmentObject var library: LibraryStore
@@ -12,11 +13,17 @@ struct ContentView: View {
         } detail: {
             SetlistBuilderView()
         }
+        .safeAreaInset(edge: .bottom) {
+            PreviewBar()
+        }
         .onReceive(NotificationCenter.default.publisher(for: .importFolderRequested)) { _ in
             presentFolderPicker()
         }
         .onReceive(NotificationCenter.default.publisher(for: .importRekordboxRequested)) { _ in
             Task { await library.importRekordbox() }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .exportSetlistRequested)) { _ in
+            presentExportPanel()
         }
         .alert("Import error", isPresented: .constant(library.lastError != nil)) {
             Button("OK") { library.lastError = nil }
@@ -32,6 +39,24 @@ struct ContentView: View {
         panel.allowsMultipleSelection = false
         if panel.runModal() == .OK, let url = panel.url {
             Task { await library.importFolder(url.path) }
+        }
+    }
+
+    private func presentExportPanel() {
+        guard !setlist.entries.isEmpty else {
+            library.lastError = "Setlist is empty - nothing to export."
+            return
+        }
+        let panel = NSSavePanel()
+        panel.allowedContentTypes = [UTType(filenameExtension: "m3u") ?? .plainText]
+        panel.nameFieldStringValue = "Crossfade Setlist.m3u"
+        if panel.runModal() == .OK, let url = panel.url {
+            let content = SetlistExporter.m3u(for: setlist.entries)
+            do {
+                try content.write(to: url, atomically: true, encoding: .utf8)
+            } catch {
+                library.lastError = "Couldn't save playlist: \(error.localizedDescription)"
+            }
         }
     }
 }

@@ -1,0 +1,31 @@
+import Foundation
+
+/// Saves/loads the library and setlist to disk so they survive an app
+/// relaunch. Previously everything lived only in @Published in-memory
+/// state - quitting the app silently threw away your whole setlist and
+/// meant re-analyzing your entire library every session.
+enum Persistence {
+    private static var directory: URL {
+        let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
+        let dir = appSupport.appendingPathComponent("Crossfade", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
+    static var libraryFile: URL { directory.appendingPathComponent("library.json") }
+    static var setlistFile: URL { directory.appendingPathComponent("setlist.json") }
+
+    static func save<T: Encodable>(_ value: T, to url: URL) {
+        do {
+            let data = try JSONEncoder().encode(value)
+            try data.write(to: url, options: .atomic)
+        } catch {
+            print("Persistence save failed for \(url.lastPathComponent): \(error)")
+        }
+    }
+
+    static func load<T: Decodable>(_ type: T.Type, from url: URL) -> T? {
+        guard let data = try? Data(contentsOf: url) else { return nil }
+        return try? JSONDecoder().decode(T.self, from: data)
+    }
+}

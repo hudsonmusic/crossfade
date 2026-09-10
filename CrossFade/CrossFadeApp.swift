@@ -4,12 +4,14 @@ import SwiftUI
 struct CrossfadeApp: App {
     @StateObject private var library = LibraryStore()
     @StateObject private var setlist = SetlistStore()
+    @StateObject private var previewStore = PreviewStore()
 
     var body: some Scene {
         WindowGroup {
             ContentView()
                 .environmentObject(library)
                 .environmentObject(setlist)
+                .environmentObject(previewStore)
                 .frame(minWidth: 900, minHeight: 600)
         }
         .commands {
@@ -23,6 +25,13 @@ struct CrossfadeApp: App {
                     NotificationCenter.default.post(name: .importRekordboxRequested, object: nil)
                 }
                 .keyboardShortcut("r", modifiers: [.command, .shift])
+
+                Divider()
+
+                Button("Export Setlist (M3U)…") {
+                    NotificationCenter.default.post(name: .exportSetlistRequested, object: nil)
+                }
+                .keyboardShortcut("e", modifiers: [.command])
             }
         }
     }
@@ -31,4 +40,5 @@ struct CrossfadeApp: App {
 extension Notification.Name {
     static let importFolderRequested = Notification.Name("importFolderRequested")
     static let importRekordboxRequested = Notification.Name("importRekordboxRequested")
+    static let exportSetlistRequested = Notification.Name("exportSetlistRequested")
 }

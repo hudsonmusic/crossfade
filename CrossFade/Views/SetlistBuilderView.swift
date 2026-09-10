@@ -3,6 +3,7 @@ import SwiftUI
 struct SetlistBuilderView: View {
     @EnvironmentObject var setlist: SetlistStore
     @EnvironmentObject var library: LibraryStore
+    @EnvironmentObject var previewStore: PreviewStore
     @State private var isSequencing = false
 
     var body: some View {
@@ -21,6 +22,16 @@ struct SetlistBuilderView: View {
                             entry: entry,
                             transitionFromPrevious: index > 0 ? setlist.transitions[index - 1] : nil
                         )
+                        .contentShape(Rectangle())
+                        .onTapGesture { previewStore.selectedTrack = entry.track }
+                        .contextMenu {
+                            Button(entry.pinned ? "Unpin" : "Pin to this position") {
+                                setlist.togglePin(entry.track)
+                            }
+                            Button("Remove from Setlist", role: .destructive) {
+                                setlist.remove(entry.track)
+                            }
+                        }
                     }
                     .onMove { setlist.move(fromOffsets: $0, toOffset: $1) }
                     .onDelete { offsets in
@@ -70,21 +81,30 @@ struct SetlistRow: View {
             if let transition = transitionFromPrevious {
                 TransitionBadge(score: transition)
             }
-            HStack {
+            HStack(spacing: 8) {
                 Text("\(index).").foregroundStyle(.secondary).frame(width: 24, alignment: .trailing)
-                VStack(alignment: .leading) {
-                    Text(entry.track.title)
-                    Text(entry.track.artist).font(.caption).foregroundStyle(.secondary)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(entry.track.title).lineLimit(1).truncationMode(.tail)
+                    Text(entry.track.artist)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
                 }
-                Spacer()
+                .frame(maxWidth: .infinity, alignment: .leading)
+
                 if let bpm = entry.track.bpm {
-                    Text(String(format: "%.0f", bpm)).font(.caption.monospacedDigit())
+                    Text(String(format: "%.0f", bpm))
+                        .font(.caption.monospacedDigit())
+                        .frame(width: 32, alignment: .trailing)
+                        .fixedSize()
                 }
                 if let key = entry.track.key {
                     Text(key.description)
                         .font(.caption.monospacedDigit())
                         .padding(.horizontal, 6).padding(.vertical, 2)
                         .background(.quaternary, in: Capsule())
+                        .fixedSize()
                 }
                 if entry.pinned {
                     Image(systemName: "pin.fill").foregroundStyle(.blue)

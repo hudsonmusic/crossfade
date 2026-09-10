@@ -13,10 +13,26 @@ struct SequenceResponse: Decodable {
 
 @MainActor
 final class LibraryStore: ObservableObject {
-    @Published var tracks: [Track] = []
+    @Published var tracks: [Track] = [] {
+        didSet { Persistence.save(tracks, to: Persistence.libraryFile) }
+    }
     @Published var isImporting = false
     @Published var importProgress: EngineProgress?
     @Published var lastError: String?
+
+    init() {
+        if let saved = Persistence.load([Track].self, from: Persistence.libraryFile) {
+            tracks = saved
+        }
+    }
+
+    /// Lets the user fix bad/missing metadata in place (folder-import titles
+    /// are sometimes just messy filenames) without re-running analysis.
+    func updateTrackInfo(id: String, title: String, artist: String) {
+        guard let idx = tracks.firstIndex(where: { $0.id == id }) else { return }
+        tracks[idx].title = title
+        tracks[idx].artist = artist
+    }
 
     func importFolder(_ folderPath: String) async {
         isImporting = true

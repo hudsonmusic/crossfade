@@ -45,7 +45,15 @@ struct SetlistEntry: Codable, Identifiable, Hashable {
 }
 
 final class SetlistStore: ObservableObject {
-    @Published var entries: [SetlistEntry] = []
+    @Published var entries: [SetlistEntry] = [] {
+        didSet { Persistence.save(entries, to: Persistence.setlistFile) }
+    }
+
+    init() {
+        if let saved = Persistence.load([SetlistEntry].self, from: Persistence.setlistFile) {
+            entries = saved
+        }
+    }
 
     var transitions: [TransitionScore?] {
         guard entries.count > 1 else { return [] }
@@ -63,5 +71,10 @@ final class SetlistStore: ObservableObject {
 
     func remove(_ track: Track) {
         entries.removeAll { $0.track.id == track.id }
+    }
+
+    func togglePin(_ track: Track) {
+        guard let idx = entries.firstIndex(where: { $0.track.id == track.id }) else { return }
+        entries[idx].pinned.toggle()
     }
 }

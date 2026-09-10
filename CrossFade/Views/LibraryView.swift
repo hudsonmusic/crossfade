@@ -3,8 +3,10 @@ import SwiftUI
 struct LibraryView: View {
     @EnvironmentObject var library: LibraryStore
     @EnvironmentObject var setlist: SetlistStore
+    @EnvironmentObject var previewStore: PreviewStore
     @State private var sortField: SortField = .title
     @State private var filterText: String = ""
+    @State private var editingTrack: Track?
 
     enum SortField: String, CaseIterable, Identifiable {
         case title = "Title", bpm = "BPM", key = "Key", energy = "Energy"
@@ -47,10 +49,17 @@ struct LibraryView: View {
                 LibraryRow(track: track)
                     .contextMenu {
                         Button("Add to Setlist") { setlist.add(track) }
+                        Button("Edit Info…") { editingTrack = track }
                     }
-                    .onTapGesture(count: 2) { setlist.add(track) }
+                    .onTapGesture { previewStore.selectedTrack = track }
+                    .simultaneousGesture(TapGesture(count: 2).onEnded { setlist.add(track) })
             }
             .listStyle(.inset)
+            .sheet(item: $editingTrack) { track in
+                EditTrackView(track: track) { title, artist in
+                    library.updateTrackInfo(id: track.id, title: title, artist: artist)
+                }
+            }
         }
         .navigationTitle("Library (\(library.tracks.count))")
         .toolbar {
@@ -129,5 +138,49 @@ struct ImportProgressView: View {
                     .foregroundStyle(.secondary)
             }
         }
+    }
+}
+
+struct EditTrackView: View {
+    @Environment(\.dismiss) private var dismiss
+    let track: Track
+    let onSave: (_ title: String, _ artist: String) -> Void
+
+    @State private var title: String
+    @State private var artist: String
+
+    init(track: Track, onSave: @escaping (String, String) -> Void) {
+        self.track = track
+        self.onSave = onSave
+        _title = State(initialValue: track.title)
+        _artist = State(initialValue: track.artist)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Edit Track Info").font(.headline)
+
+            VStack(alignment: .leading, spacing: 4) {
+                Text("Title").font(.caption).foregroundStyle(.secondary)
+                TextField("Title", text: $title).textFieldStyle(.roundedBorder)
+            }
+            VStack(alignment: .leading, spacing: 4) {
+                Text("Artist").font(.caption).foregroundStyle(.secondary)
+                TextField("Artist", text: $artist).textFieldStyle(.roundedBorder)
+            }
+
+            HStack {
+                Spacer()
+                Button("Cancel") { dismiss() }
+                Button("Save") {
+                    onSave(title.trimmingCharacters(in: .whitespaces), artist.trimmingCharacters(in: .whitespaces))
+                    dismiss()
+                }
+                .keyboardShortcut(.defaultAction)
+                .disabled(title.trimmingCharacters(in: .whitespaces).isEmpty)
+            }
+        }
+        .padding(20)
+        .frame(width: 320)
     }
 }
