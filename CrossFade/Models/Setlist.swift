@@ -1,5 +1,6 @@
 import Combine
 import Foundation
+import SwiftUI
 
 /// A scored transition between two consecutive tracks in a setlist.
 struct TransitionScore: Codable, Hashable {
