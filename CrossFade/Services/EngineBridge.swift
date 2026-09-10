@@ -27,9 +27,8 @@ enum EngineBridge {
     }
 
     private static var repoRoot: URL {
-        // Sources/Crossfade/Services/EngineBridge.swift -> repo root is 4 levels up.
+        // CrossFade/Services/EngineBridge.swift -> repo root is 3 levels up.
         URL(fileURLWithPath: #filePath)
-            .deletingLastPathComponent()
             .deletingLastPathComponent()
             .deletingLastPathComponent()
             .deletingLastPathComponent()
