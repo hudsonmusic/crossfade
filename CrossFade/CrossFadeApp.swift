@@ -12,8 +12,11 @@ struct CrossfadeApp: App {
                 .environmentObject(library)
                 .environmentObject(setlist)
                 .environmentObject(previewStore)
-                .frame(minWidth: 900, minHeight: 600)
+                .frame(minWidth: 1100, minHeight: 700)
         }
+        .defaultSize(width: 1440, height: 900)
+        .defaultPosition(.center)
+        .windowResizability(.contentMinSize)
         .commands {
             CommandGroup(replacing: .newItem) {
                 Button("Import Folder…") {

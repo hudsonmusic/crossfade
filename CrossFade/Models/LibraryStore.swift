@@ -20,6 +20,16 @@ struct SuggestResponse: Decodable {
     var suggestions: [Suggestion]
 }
 
+struct RekordboxPlaylist: Decodable, Identifiable, Hashable {
+    var id: String
+    var name: String
+    var trackCount: Int?
+}
+
+struct PlaylistsResponse: Decodable {
+    var playlists: [RekordboxPlaylist]
+}
+
 @MainActor
 final class LibraryStore: ObservableObject {
     // Persisted so the library survives a quit/relaunch - re-analyzing a
@@ -95,7 +105,7 @@ final class LibraryStore: ObservableObject {
         }
     }
 
-    func importRekordbox(databasePath: String? = nil) async {
+    func importRekordbox(databasePath: String? = nil, playlistId: String? = nil) async {
         isImporting = true
         importProgress = EngineProgress(current: 0, total: 0, label: "starting…")
         defer {
@@ -105,6 +115,7 @@ final class LibraryStore: ObservableObject {
         do {
             var command: [String: Any] = ["action": "import_rekordbox"]
             if let databasePath { command["database_path"] = databasePath }
+            if let playlistId { command["playlist_id"] = playlistId }
             let response: AnalyzeResponse = try await EngineBridge.run(
                 command: command,
                 onProgress: { [weak self] progress in
@@ -114,6 +125,21 @@ final class LibraryStore: ObservableObject {
             merge(response.tracks)
         } catch {
             lastError = error.localizedDescription
+        }
+    }
+
+    /// Lists the playlists on a connected Rekordbox library, so the
+    /// import sheet can offer "just this gig's playlist" instead of
+    /// always pulling in the entire USB drive.
+    func listRekordboxPlaylists(databasePath: String? = nil) async -> [RekordboxPlaylist] {
+        do {
+            var command: [String: Any] = ["action": "list_rekordbox_playlists"]
+            if let databasePath { command["database_path"] = databasePath }
+            let response: PlaylistsResponse = try await EngineBridge.run(command: command)
+            return response.playlists
+        } catch {
+            lastError = error.localizedDescription
+            return []
         }
     }
 

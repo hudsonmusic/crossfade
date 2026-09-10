@@ -12,19 +12,33 @@ struct LibraryView: View {
     @State private var openerSuggestions: [Suggestion] = []
     @State private var isLoadingOpeners = false
     @State private var showOpeners = true
+    @State private var compatibleOnly = false
 
     enum SortField: String, CaseIterable, Identifiable {
         case title = "Title", bpm = "BPM", key = "Key", energy = "Energy"
         var id: String { rawValue }
     }
 
+    /// The last track in the active setlist, if any - what "compatible
+    /// with" means when the compatible-only filter is on.
+    private var lastSetlistTrack: Track? { setlist.entries.last?.track }
+
     var filteredSorted: [Track] {
-        let filtered = filterText.isEmpty
+        var filtered = filterText.isEmpty
             ? library.tracks
             : library.tracks.filter {
                 $0.title.localizedCaseInsensitiveContains(filterText) ||
                 $0.artist.localizedCaseInsensitiveContains(filterText)
             }
+        if compatibleOnly, let lastKey = lastSetlistTrack?.key {
+            // "Compatible" = Smooth or OK by the same key-distance scale
+            // TransitionBadge uses (< 2.0 on the 0...~4 scale from
+            // CamelotKey.distance), not just a strict wheel-neighbor check.
+            filtered = filtered.filter { track in
+                guard let key = track.key else { return false }
+                return lastKey.distance(to: key) < 2.0
+            }
+        }
         switch sortField {
         case .title: return filtered.sorted { $0.title < $1.title }
         case .bpm: return filtered.sorted { ($0.bpm ?? 0) < ($1.bpm ?? 0) }
@@ -51,11 +65,22 @@ struct LibraryView: View {
                 .padding(.vertical, 6)
                 .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 8))
 
-                Picker("Sort", selection: $sortField) {
-                    ForEach(SortField.allCases) { Text($0.rawValue).tag($0) }
+                HStack(spacing: 10) {
+                    Picker("Sort", selection: $sortField) {
+                        ForEach(SortField.allCases) { Text($0.rawValue).tag($0) }
+                    }
+                    .pickerStyle(.menu)
+                    .controlSize(.small)
+
+                    if lastSetlistTrack != nil {
+                        Toggle(isOn: $compatibleOnly) {
+                            Text("Mixes with last track")
+                        }
+                        .toggleStyle(.checkbox)
+                        .font(.caption)
+                        .controlSize(.small)
+                    }
                 }
-                .pickerStyle(.menu)
-                .controlSize(.small)
             }
             .padding(10)
 

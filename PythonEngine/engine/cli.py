@@ -131,16 +131,21 @@ def handle_analyze(command: dict) -> dict:
 def handle_import_rekordbox(command: dict) -> dict:
     _emit_progress(0, 1, "connecting to Rekordbox library")
     database_path = command.get("database_path")
+    playlist_id = command.get("playlist_id")
 
-    # Progress streams live from import_library itself now (see its
-    # PERFORMANCE note) rather than only after the whole library has
-    # already loaded - previously the app looked frozen for the entire
-    # import because nothing was reported until raw_tracks was fully built.
+    # Progress streams live from import_library/import_playlist itself
+    # now (see the PERFORMANCE note in rekordbox_import.py) rather than
+    # only after the whole library has already loaded - previously the
+    # app looked frozen for the entire import because nothing was
+    # reported until raw_tracks was fully built.
     def report(index: int, total: int, raw: dict) -> None:
         if index == 1 or index % 25 == 0 or index == total:
             _emit_progress(index, total, raw.get("title", ""))
 
-    raw_tracks = rekordbox_import.import_library(database_path, on_track=report)
+    if playlist_id:
+        raw_tracks = rekordbox_import.import_playlist(playlist_id, database_path, on_track=report)
+    else:
+        raw_tracks = rekordbox_import.import_library(database_path, on_track=report)
     total = len(raw_tracks)
 
     cache = _load_cache()
@@ -163,6 +168,12 @@ def handle_import_rekordbox(command: dict) -> dict:
     _emit_progress(total, total, "done")
     _save_cache(cache)
     return {"tracks": tracks}
+
+
+def handle_list_rekordbox_playlists(command: dict) -> dict:
+    database_path = command.get("database_path")
+    playlists = rekordbox_import.list_playlists(database_path)
+    return {"playlists": playlists}
 
 
 def handle_sequence(command: dict) -> dict:
@@ -200,6 +211,7 @@ def handle_suggest_next(command: dict) -> dict:
 _HANDLERS = {
     "analyze": handle_analyze,
     "import_rekordbox": handle_import_rekordbox,
+    "list_rekordbox_playlists": handle_list_rekordbox_playlists,
     "sequence": handle_sequence,
     "suggest_openers": handle_suggest_openers,
     "suggest_next": handle_suggest_next,

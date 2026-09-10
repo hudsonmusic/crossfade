@@ -5,6 +5,9 @@ import UniformTypeIdentifiers
 struct ContentView: View {
     @EnvironmentObject var library: LibraryStore
     @EnvironmentObject var setlist: SetlistStore
+    @EnvironmentObject var previewStore: PreviewStore
+    @State private var showingRekordboxImport = false
+    @State private var showingInspector = false
 
     var body: some View {
         NavigationSplitView {
@@ -12,18 +15,35 @@ struct ContentView: View {
                 .navigationSplitViewColumnWidth(min: 320, ideal: 380, max: 480)
         } detail: {
             SetlistBuilderView()
+                .toolbar {
+                    ToolbarItem {
+                        Button {
+                            showingInspector.toggle()
+                        } label: {
+                            Image(systemName: "info.circle")
+                        }
+                        .help("Track details")
+                    }
+                }
         }
         .safeAreaInset(edge: .bottom) {
             PreviewBar()
+        }
+        .inspector(isPresented: $showingInspector) {
+            TrackInspectorView(track: previewStore.selectedTrack)
+                .inspectorColumnWidth(min: 240, ideal: 280, max: 360)
         }
         .onReceive(NotificationCenter.default.publisher(for: .importFolderRequested)) { _ in
             presentFolderPicker()
         }
         .onReceive(NotificationCenter.default.publisher(for: .importRekordboxRequested)) { _ in
-            Task { await library.importRekordbox() }
+            showingRekordboxImport = true
         }
         .onReceive(NotificationCenter.default.publisher(for: .exportSetlistRequested)) { _ in
             presentExportPanel()
+        }
+        .sheet(isPresented: $showingRekordboxImport) {
+            RekordboxImportView()
         }
         .alert("Import error", isPresented: .constant(library.lastError != nil)) {
             Button("OK") { library.lastError = nil }

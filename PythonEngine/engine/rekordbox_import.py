@@ -49,6 +49,55 @@ _REKORDBOX_KEY_ID_TO_PITCH_CLASS = {
 }
 
 
+def _open_db(database_path: str | None = None):
+    from pyrekordbox import Rekordbox6Database
+
+    return Rekordbox6Database(db_dir=database_path) if database_path else Rekordbox6Database()
+
+
+def _prefetch_artist_names(db) -> dict:
+    # One query for all artist names, instead of one lazy-loaded query
+    # per track (see PERFORMANCE note above - this is the actual fix).
+    artist_names: dict = {}
+    try:
+        for artist in db.get_artist():
+            artist_names[artist.ID] = artist.Name
+    except Exception:
+        pass  # fall back to the slower per-row path below if this fails
+    return artist_names
+
+
+def _content_to_track(content, artist_names: dict) -> dict:
+    key_id = getattr(content, "KeyID", None)
+    key = None
+    if key_id in _REKORDBOX_KEY_ID_TO_PITCH_CLASS:
+        pitch_class, is_major = _REKORDBOX_KEY_ID_TO_PITCH_CLASS[key_id]
+        key = to_camelot(pitch_class, is_major)
+
+    bpm_raw = getattr(content, "BPM", None)  # Rekordbox stores BPM * 100 as an int
+    bpm = (bpm_raw / 100.0) if bpm_raw else None
+
+    artist_id = getattr(content, "ArtistID", None)
+    artist_name = artist_names.get(artist_id) if artist_id is not None else None
+    if artist_name is None:
+        # Not covered by the bulk prefetch (e.g. artist_id missing from
+        # the artist table for some reason) - fall back to the slow
+        # lazy-loaded path rather than silently guessing "Unknown".
+        artist_name = content.Artist.Name if getattr(content, "Artist", None) else "Unknown"
+
+    return {
+        "id": f"rb:{content.ID}",
+        "title": content.Title or "Unknown",
+        "artist": artist_name or "Unknown",
+        "file_path": content.FolderPath or "",
+        "bpm": bpm,
+        "key": key,
+        "vibe": None,
+        "source": "rekordbox",
+        "duration_seconds": getattr(content, "Length", None),
+    }
+
+
 def import_library(
     database_path: str | None = None,
     on_track: Callable[[int, int, dict], None] | None = None,
@@ -65,52 +114,83 @@ def import_library(
     track is read (1-indexed `index`) so the caller can report real
     progress instead of blocking silently until the whole library loads.
     """
-    from pyrekordbox import Rekordbox6Database
-
-    db = Rekordbox6Database(db_dir=database_path) if database_path else Rekordbox6Database()
-
-    # One query for all artist names, instead of one lazy-loaded query
-    # per track (see PERFORMANCE note above - this is the actual fix).
-    artist_names: dict = {}
-    try:
-        for artist in db.get_artist():
-            artist_names[artist.ID] = artist.Name
-    except Exception:
-        pass  # fall back to the slower per-row path below if this fails
+    db = _open_db(database_path)
+    artist_names = _prefetch_artist_names(db)
 
     contents = list(db.get_content())
     total = len(contents)
 
     tracks = []
     for i, content in enumerate(contents):
-        key_id = getattr(content, "KeyID", None)
-        key = None
-        if key_id in _REKORDBOX_KEY_ID_TO_PITCH_CLASS:
-            pitch_class, is_major = _REKORDBOX_KEY_ID_TO_PITCH_CLASS[key_id]
-            key = to_camelot(pitch_class, is_major)
+        track = _content_to_track(content, artist_names)
+        tracks.append(track)
+        if on_track:
+            on_track(i + 1, total, track)
 
-        bpm_raw = getattr(content, "BPM", None)  # Rekordbox stores BPM * 100 as an int
-        bpm = (bpm_raw / 100.0) if bpm_raw else None
+    return tracks
 
-        artist_id = getattr(content, "ArtistID", None)
-        artist_name = artist_names.get(artist_id) if artist_id is not None else None
-        if artist_name is None:
-            # Not covered by the bulk prefetch (e.g. artist_id missing from
-            # the artist table for some reason) - fall back to the slow
-            # lazy-loaded path rather than silently guessing "Unknown".
-            artist_name = content.Artist.Name if getattr(content, "Artist", None) else "Unknown"
 
-        track = {
-            "id": f"rb:{content.ID}",
-            "title": content.Title or "Unknown",
-            "artist": artist_name or "Unknown",
-            "file_path": content.FolderPath or "",
-            "bpm": bpm,
-            "key": key,
-            "vibe": None,
-            "source": "rekordbox",
-            "duration_seconds": getattr(content, "Length", None),
-        }
+def list_playlists(database_path: str | None = None) -> list[dict]:
+    """Returns [{"id": str, "name": str, "track_count": int | None}, ...]
+    for every real playlist on the connected USB/Rekordbox library
+    (playlist *folders* are skipped - only importable track lists are
+    listed). Lets the user pick a specific gig/prepared playlist to
+    import instead of the whole collection.
+
+    NOTE: pyrekordbox's exact attribute names for distinguishing a
+    folder from a playlist, and for reading a playlist's contents, have
+    not been verified against a real Rekordbox database from this
+    environment (same caveat as _REKORDBOX_KEY_ID_TO_PITCH_CLASS above) -
+    if this errors, the traceback printed to stderr will show exactly
+    which attribute/call didn't match your pyrekordbox version.
+    """
+    db = _open_db(database_path)
+    playlists = []
+    for pl in db.get_playlist():
+        # Rekordbox represents playlist folders as rows in the same
+        # table; `Attribute == 1` (or an `is_folder` property on newer
+        # pyrekordbox versions) marks a folder rather than a real
+        # playlist - skip those, there's nothing to import from them
+        # directly.
+        is_folder = getattr(pl, "is_folder", None)
+        if is_folder is None:
+            is_folder = getattr(pl, "Attribute", 0) == 1
+        if is_folder:
+            continue
+        try:
+            track_count = len(list(db.get_playlist_contents(pl)))
+        except Exception:
+            track_count = None
+        playlists.append({"id": str(pl.ID), "name": pl.Name or "Untitled", "track_count": track_count})
+    return playlists
+
+
+def import_playlist(
+    playlist_id: str,
+    database_path: str | None = None,
+    on_track: Callable[[int, int, dict], None] | None = None,
+) -> list[dict]:
+    """Same shape as import_library, but only the tracks in one specific
+    playlist, in that playlist's own order (so an already-ordered gig
+    playlist from Rekordbox comes in ready to go, not alphabetized).
+    """
+    db = _open_db(database_path)
+    artist_names = _prefetch_artist_names(db)
+
+    playlist = next((pl for pl in db.get_playlist() if str(pl.ID) == str(playlist_id)), None)
+    if playlist is None:
+        raise ValueError(f"no playlist with id {playlist_id!r}")
+
+    contents = list(db.get_playlist_contents(playlist))
+    total = len(contents)
+
+    tracks = []
+    for i, entry in enumerate(contents):
+        # get_playlist_contents may return playlist-membership rows
+        # (with a .Content relationship) rather than Content rows
+        # directly, depending on pyrekordbox version - handle both.
+        content = getattr(entry, "Content", entry)
+        track = _content_to_track(content, artist_names)
         tracks.append(track)
         if on_track:
             on_track(i + 1, total, track)

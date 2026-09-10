@@ -8,6 +8,9 @@ struct SetlistBuilderView: View {
     @State private var isDropTargeted = false
     @State private var nextSuggestions: [Suggestion] = []
     @State private var isLoadingSuggestions = false
+    @State private var showingStats = false
+    @State private var renamingId: String?
+    @State private var renameText = ""
 
     private var suggestedNextTracks: [Track] {
         nextSuggestions.compactMap { suggestion in library.tracks.first { $0.id == suggestion.id } }
@@ -83,8 +86,53 @@ struct SetlistBuilderView: View {
             if added { Task { await loadSuggestions() } }
             return added
         } isTargeted: { isDropTargeted = $0 }
-        .navigationTitle("Setlist (\(setlist.entries.count))")
+        .navigationTitle("\(setlist.activeName) (\(setlist.entries.count))")
         .toolbar {
+            ToolbarItem(placement: .navigation) {
+                Menu {
+                    ForEach(setlist.setlists) { saved in
+                        Button {
+                            setlist.activeId = saved.id
+                        } label: {
+                            if saved.id == setlist.activeId {
+                                Label(saved.name, systemImage: "checkmark")
+                            } else {
+                                Text(saved.name)
+                            }
+                        }
+                    }
+                    Divider()
+                    Button("New Setlist…") {
+                        renamingId = "new"
+                        renameText = "New Set"
+                    }
+                    Button("Rename Current…") {
+                        renamingId = setlist.activeId
+                        renameText = setlist.activeName
+                    }
+                    Button("Duplicate Current") {
+                        if let id = setlist.activeId { setlist.duplicateSetlist(id) }
+                    }
+                    if setlist.setlists.count > 1 {
+                        Button("Delete Current", role: .destructive) {
+                            if let id = setlist.activeId { setlist.deleteSetlist(id) }
+                        }
+                    }
+                } label: {
+                    Label(setlist.activeName, systemImage: "list.bullet.rectangle")
+                }
+            }
+            ToolbarItem {
+                Button {
+                    showingStats = true
+                } label: {
+                    Image(systemName: "chart.bar.xaxis")
+                }
+                .help("Set statistics")
+                .popover(isPresented: $showingStats) {
+                    SetStatsView(entries: setlist.entries)
+                }
+            }
             ToolbarItem {
                 Button {
                     Task { await autoSequence() }
@@ -97,6 +145,21 @@ struct SetlistBuilderView: View {
                 }
                 .disabled(setlist.entries.count < 2 || isSequencing)
                 .help("Reorder the current setlist so it reads as a journey: builds toward a peak, not just smooth adjacent transitions")
+            }
+        }
+        .alert(
+            renamingId == "new" ? "New Setlist" : "Rename Setlist",
+            isPresented: Binding(get: { renamingId != nil }, set: { if !$0 { renamingId = nil } })
+        ) {
+            TextField("Name", text: $renameText)
+            Button("Cancel", role: .cancel) { renamingId = nil }
+            Button(renamingId == "new" ? "Create" : "Rename") {
+                if renamingId == "new" {
+                    setlist.createSetlist(name: renameText.isEmpty ? "New Set" : renameText)
+                } else if let id = renamingId {
+                    setlist.renameSetlist(id, to: renameText)
+                }
+                renamingId = nil
             }
         }
         .task(id: setlist.entries.count) {

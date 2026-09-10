@@ -10,7 +10,8 @@ PythonEngine/**/__pycache__/
 *.pyc
 
 # Downloaded genre-classification models (fetched on first use, see engine/genre.py)
-PythonEngine/models/
+PythonEngine/models/*
+!PythonEngine/models/README.md
 
 # macOS
 .DS_Store

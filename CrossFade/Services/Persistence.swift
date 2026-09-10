@@ -13,7 +13,10 @@ enum Persistence {
     }
 
     static var libraryFile: URL { directory.appendingPathComponent("library.json") }
+    /// Legacy single-setlist file - only read once, during migration to
+    /// `setlistsFile` (see SetlistStore.init). Never written to anymore.
     static var setlistFile: URL { directory.appendingPathComponent("setlist.json") }
+    static var setlistsFile: URL { directory.appendingPathComponent("setlists.json") }
 
     static func save<T: Encodable>(_ value: T, to url: URL) {
         do {
