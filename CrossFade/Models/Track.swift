@@ -51,6 +51,11 @@ struct Track: Codable, Identifiable, Hashable {
     var bpm: Double?
     var key: CamelotKey?
     var vibe: VibeProfile?
+    /// Genre/style label from Essentia's Discogs-EffNet classifier
+    /// (e.g. "Electronic – Deep House"), when genre detection is
+    /// available - nil for Rekordbox imports (not computed there) or
+    /// when the local genre model isn't installed/downloaded.
+    var genre: String?
     var source: TrackSource
     var durationSeconds: Double?
 

@@ -220,11 +220,19 @@ struct LibraryRow: View {
                     .font(.body)
                     .lineLimit(1)
                     .truncationMode(.tail)
-                Text(track.artist)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
+                HStack(spacing: 4) {
+                    Text(track.artist)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    if let genre = track.genre {
+                        Text("· \(genre)")
+                            .foregroundStyle(.tertiary)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    }
+                }
+                .font(.caption)
+                .foregroundStyle(.secondary)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
 

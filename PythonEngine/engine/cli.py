@@ -44,7 +44,7 @@ import json
 import sys
 from pathlib import Path
 
-from . import analysis, metadata, rekordbox_import, sequencer, vibe
+from . import analysis, genre, metadata, rekordbox_import, sequencer, vibe
 
 AUDIO_EXTENSIONS = {".mp3", ".wav", ".aiff", ".aif", ".flac", ".m4a"}
 _TRACK_CACHE_PATH = Path.home() / "Library" / "Application Support" / "Crossfade" / "track_cache.json"
@@ -98,14 +98,25 @@ def handle_analyze(command: dict) -> dict:
 
         tags = metadata.read_tags(str(path))
 
+        # Prefer BPM/key already written by a professional analysis tool
+        # (Mixed In Key, Rekordbox, Serato, Traktor all tag these) over
+        # re-detecting from raw audio - it's both faster and more
+        # trustworthy when it's there.
+        embedded = metadata.read_embedded_analysis(str(path))
+        bpm = embedded["bpm"] if embedded["bpm"] is not None else audio_info["bpm"]
+        key = embedded["key"] if embedded["key"] is not None else audio_info["key"]
+
+        genre_info = genre.detect_genre(str(path))
+
         track = {
             "id": track_id,
             "title": tags["title"],
             "artist": tags["artist"],
             "filePath": str(path),
-            "bpm": audio_info["bpm"],
-            "key": audio_info["key"],
+            "bpm": bpm,
+            "key": key,
             "vibe": vibe_info,
+            "genre": genre_info["label"] if genre_info else None,
             "source": "analyzedLocally",
             "durationSeconds": audio_info["duration_seconds"],
         }

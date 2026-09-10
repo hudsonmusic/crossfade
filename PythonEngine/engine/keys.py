@@ -19,6 +19,13 @@ _MINOR_TO_CAMELOT = {
 
 PITCH_CLASS_NAMES = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"]
 
+# Enharmonic aliases (flats) mapped to the same pitch class index as their
+# sharp equivalent, so a note name spelled either way parses correctly.
+_NOTE_NAME_TO_PITCH_CLASS = {name: i for i, name in enumerate(PITCH_CLASS_NAMES)}
+_NOTE_NAME_TO_PITCH_CLASS.update({
+    "Db": 1, "Eb": 3, "Fb": 4, "Gb": 6, "Ab": 8, "Bb": 10, "Cb": 11,
+})
+
 
 def to_camelot(pitch_class: int, is_major: bool) -> dict:
     """Returns {"number": int, "is_major": bool, "label": str}."""
@@ -29,3 +36,46 @@ def to_camelot(pitch_class: int, is_major: bool) -> dict:
         "is_major": is_major,
         "label": f"{number}{'B' if is_major else 'A'}",
     }
+
+
+def from_note_name(note: str, is_major: bool) -> dict | None:
+    """Converts a note name ("C", "C#", "Db", ...) + mode to Camelot
+    notation. Returns None for a name we don't recognize.
+    """
+    pitch_class = _NOTE_NAME_TO_PITCH_CLASS.get(note.strip().capitalize())
+    if pitch_class is None:
+        return None
+    return to_camelot(pitch_class, is_major)
+
+
+def parse_key_label(label: str) -> dict | None:
+    """Parses a key that's already embedded in a file's tags (e.g. the
+    TKEY frame written by Mixed In Key, Rekordbox, or Serato) rather than
+    re-detected from raw audio. Trusting an existing professional
+    analysis, when present, beats re-guessing from the waveform.
+
+    Accepts either Camelot notation directly ("8A", "11B") or standard
+    note notation ("Am", "C#m", "Bbmin", "F", "Dmaj"). Returns None if the
+    label doesn't parse as either.
+    """
+    import re
+
+    text = label.strip()
+    if not text:
+        return None
+
+    camelot_match = re.fullmatch(r"(\d{1,2})\s*([ABab])", text)
+    if camelot_match:
+        number = int(camelot_match.group(1))
+        if 1 <= number <= 12:
+            is_major = camelot_match.group(2).upper() == "B"
+            return {"number": number, "is_major": is_major, "label": f"{number}{'B' if is_major else 'A'}"}
+
+    note_match = re.fullmatch(r"([A-Ga-g])([#b]?)\s*(maj|major|min|minor|m)?", text)
+    if note_match:
+        note = note_match.group(1).upper() + note_match.group(2)
+        mode = (note_match.group(3) or "").lower()
+        is_major = mode not in ("min", "minor", "m")
+        return from_note_name(note, is_major)
+
+    return None

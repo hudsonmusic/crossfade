@@ -9,6 +9,9 @@ PythonEngine/.venv/
 PythonEngine/**/__pycache__/
 *.pyc
 
+# Downloaded genre-classification models (fetched on first use, see engine/genre.py)
+PythonEngine/models/
+
 # macOS
 .DS_Store
 
