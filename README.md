@@ -38,14 +38,36 @@ docs/ARCHITECTURE.md for the current stub state and next steps.
 ## Getting started (on your Mac, not in this sandbox)
 
 ```bash
-# Python engine
+# Python engine (dev mode - lets Xcode/the app run against your venv directly)
 cd PythonEngine
 python3 -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
-
-# Swift app (requires Xcode / Xcode Command Line Tools)
-cd ..
-swift run
-# or: open Package.swift in Xcode
 ```
+
+Open `CrossFade.xcodeproj` in Xcode and run (⌘R). In dev mode the app
+shells out to this venv's `python3` + `engine/cli.py` directly, so you can
+edit the Python engine and just relaunch to see changes - no rebuild step.
+
+### Bundling the engine into the app (for a real, portable build)
+
+The dev-mode venv only exists on your machine at a fixed path, so it's
+not something you can ship. When you want the app to be self-contained
+(no Python install required on whatever Mac runs it), compile the engine
+into a standalone binary and bundle it:
+
+```bash
+./PythonEngine/build_engine.sh
+```
+
+This uses PyInstaller to freeze the Python engine (interpreter +
+librosa/numpy/etc., all of it) into one executable at
+`CrossFade/PythonEngine/crossfade-engine`. Xcode's file-system-synced
+project groups pick up anything in that folder automatically, so just
+rebuild in Xcode (⌘B) afterward and the binary gets bundled into the
+app's Resources - the running app will then use it instead of the venv.
+
+Run the build script again any time you change the Python engine code
+and want that change to show up in an actual built app; Xcode does not
+do this automatically, and the bundled binary is gitignored (it's a
+build artifact, not source) so it won't show up as a diff.

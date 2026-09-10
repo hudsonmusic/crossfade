@@ -1,63 +1,98 @@
 import Foundation
 
-/// Talks to PythonEngine/engine/cli.py as a subprocess. One call = one
-/// process spawn + one JSON round-trip over stdin/stdout, so callers should
-/// batch (e.g. "analyze these 40 files") rather than call per-track.
+/// Talks to the Python analysis/sequencing engine as a subprocess. One call
+/// = one process spawn + one JSON round-trip over stdin/stdout, so callers
+/// should batch (e.g. "analyze these 40 files") rather than call per-track.
 ///
-/// This is dev-scaffold plumbing: it locates PythonEngine by walking up
-/// from the source file's own path, which only works when running via
-/// `swift run` from the repo. Once this ships as a real .app, bundle
-/// PythonEngine into the app's Resources and point `enginePath` there
-/// instead (see note in Package.swift).
+/// Two ways this gets invoked, checked in order:
+///
+/// 1. **Bundled binary** — a standalone executable built by
+///    `PythonEngine/build_engine.sh` (PyInstaller), containing Python +
+///    librosa/numpy/etc. baked in. No system Python needed. This is what
+///    ships in a built .app: the binary lives at
+///    `CrossFade/PythonEngine/crossfade-engine` in the source tree, which
+///    Xcode's file-system-synchronized group bundles automatically into
+///    the app's Resources. Run `./PythonEngine/build_engine.sh` any time
+///    the Python engine code changes and you want that reflected in the
+///    actual app — Xcode won't do this for you automatically.
+/// 2. **Dev-mode fallback** — if no bundled binary is found (e.g. you
+///    haven't run the build script yet), falls back to invoking
+///    `PythonEngine/engine/cli.py` via the dev venv's `python3`, same as
+///    before. Lets you iterate on the Python code without rebuilding the
+///    binary every time.
 enum EngineBridge {
     enum EngineError: Error, LocalizedError {
-        case pythonNotFound
         case engineNotFound
         case processFailed(String)
         case decodingFailed(Error)
 
         var errorDescription: String? {
             switch self {
-            case .pythonNotFound: return "Couldn't find a python3 interpreter."
-            case .engineNotFound: return "Couldn't locate PythonEngine/engine/cli.py."
-            case .processFailed(let stderr): return "Analysis engine failed: \(stderr)"
-            case .decodingFailed(let err): return "Couldn't decode engine response: \(err)"
+            case .engineNotFound:
+                return "Couldn't find the analysis engine (bundled binary or dev venv)."
+            case .processFailed(let stderr):
+                return "Analysis engine failed: \(stderr)"
+            case .decodingFailed(let err):
+                return "Couldn't decode engine response: \(err)"
             }
         }
     }
 
+    /// How to launch the engine process: a standalone bundled binary run
+    /// directly, or a python3 interpreter run against cli.py.
+    private enum Invocation {
+        case bundledBinary(URL)
+        case pythonScript(interpreter: URL, cliPath: URL)
+    }
+
     private static var repoRoot: URL {
         // CrossFade/Services/EngineBridge.swift -> repo root is 3 levels up.
+        // (Only meaningful in dev-mode fallback; the bundled binary is
+        // located via Bundle.main instead, which works in a shipped .app.)
         URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent()
             .deletingLastPathComponent()
             .deletingLastPathComponent()
     }
 
-    private static var cliPath: URL {
-        repoRoot.appendingPathComponent("PythonEngine/engine/cli.py")
-    }
+    private static func resolveInvocation() -> Invocation? {
+        // 1. Bundled binary, wherever Xcode put it in the built app.
+        if let resourceURL = Bundle.main.resourceURL {
+            let bundled = resourceURL.appendingPathComponent("PythonEngine/crossfade-engine")
+            if FileManager.default.isExecutableFile(atPath: bundled.path) {
+                return .bundledBinary(bundled)
+            }
+        }
 
-    /// Prefer the engine's own venv if present, else fall back to `python3` on PATH.
-    private static var pythonExecutable: URL {
+        // 2. Dev-mode fallback: venv python3 + cli.py directly from source.
+        let cliPath = repoRoot.appendingPathComponent("PythonEngine/engine/cli.py")
+        guard FileManager.default.fileExists(atPath: cliPath.path) else { return nil }
+
         let venvPython = repoRoot.appendingPathComponent("PythonEngine/.venv/bin/python3")
         if FileManager.default.isExecutableFile(atPath: venvPython.path) {
-            return venvPython
+            return .pythonScript(interpreter: venvPython, cliPath: cliPath)
         }
-        return URL(fileURLWithPath: "/usr/bin/env")
+        // Last resort: whatever python3 is on PATH via /usr/bin/env.
+        return .pythonScript(interpreter: URL(fileURLWithPath: "/usr/bin/env"), cliPath: cliPath)
     }
 
-    /// Sends a JSON command to cli.py and decodes the JSON response.
+    /// Sends a JSON command to the engine and decodes the JSON response.
     /// `command` is e.g. {"action": "analyze", "paths": [...]}.
     static func run<Response: Decodable>(command: [String: Any]) async throws -> Response {
-        guard FileManager.default.fileExists(atPath: cliPath.path) else {
+        guard let invocation = resolveInvocation() else {
             throw EngineError.engineNotFound
         }
 
         let process = Process()
-        let usingEnvWrapper = pythonExecutable.lastPathComponent == "env"
-        process.executableURL = pythonExecutable
-        process.arguments = usingEnvWrapper ? ["python3", cliPath.path] : [cliPath.path]
+        switch invocation {
+        case .bundledBinary(let binary):
+            process.executableURL = binary
+            process.arguments = []
+        case .pythonScript(let interpreter, let cliPath):
+            let usingEnvWrapper = interpreter.lastPathComponent == "env"
+            process.executableURL = interpreter
+            process.arguments = usingEnvWrapper ? ["python3", cliPath.path] : [cliPath.path]
+        }
 
         let stdin = Pipe()
         let stdout = Pipe()

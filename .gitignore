@@ -20,3 +20,8 @@ SampleData/*
 xcuserdata/
 *.xcworkspace/xcuserdata/
 DerivedData/
+
+# PyInstaller build output (rebuild locally via PythonEngine/build_engine.sh)
+PythonEngine/build/
+PythonEngine/dist/
+CrossFade/PythonEngine/

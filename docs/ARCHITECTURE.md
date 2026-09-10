@@ -99,3 +99,13 @@ rather than one process spawn per track.
   becomes annoying (e.g. during interactive re-sequencing), consider a
   long-lived local server (FastAPI over a unix socket) instead of
   spawning a fresh process per request.
+- **Engine distribution**: the engine ships as a PyInstaller-frozen
+  standalone binary (`PythonEngine/build_engine.sh` ->
+  `CrossFade/PythonEngine/crossfade-engine`), not a system Python + venv
+  dependency, so the built app works on a machine with no Python
+  installed. Tradeoff: adds ~150-300MB to the app, since librosa pulls in
+  numpy/scipy/numba/scikit-learn. `EngineBridge.swift` checks for this
+  bundled binary first and falls back to the dev venv + `cli.py` when
+  it's absent, so local iteration on the Python code doesn't require
+  re-running PyInstaller each time - only do that when you want a change
+  reflected in an actual portable build.
