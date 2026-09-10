@@ -28,12 +28,13 @@ struct LibraryView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            HStack {
+            VStack(alignment: .leading, spacing: 6) {
                 TextField("Filter", text: $filterText)
+                    .textFieldStyle(.roundedBorder)
                 Picker("Sort", selection: $sortField) {
                     ForEach(SortField.allCases) { Text($0.rawValue).tag($0) }
                 }
-                .frame(width: 140)
+                .pickerStyle(.menu)
             }
             .padding(8)
 
