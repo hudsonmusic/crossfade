@@ -54,7 +54,7 @@ final class AudioPlayerService: ObservableObject {
 
             meter.precompute(url: url)
             engine.connect(playerNode, to: engine.mainMixerNode, format: format)
-            installTap(format: format)
+            installTap()
             if !engine.isRunning {
                 try engine.start()
             }
@@ -205,13 +205,18 @@ final class AudioPlayerService: ObservableObject {
 
     // MARK: - Live spectrum tap
 
-    private func installTap(format: AVAudioFormat) {
+    /// The tap sits on the mixer's *output*, which runs at the output
+    /// device's format - not the track's. Passing the track's format
+    /// crashed (uncaught AVAudioEngine exception) whenever a track with a
+    /// different sample rate or channel count was loaded while the engine
+    /// was already running. nil = use the bus's own format, always valid.
+    private func installTap() {
         engine.mainMixerNode.removeTap(onBus: 0)
         let bufferSize: AVAudioFrameCount = 2048
         let setup = fftSetup
         let meter = meter
         let analyzer = SpectrumAnalyzer(fftSetup: setup)
-        engine.mainMixerNode.installTap(onBus: 0, bufferSize: bufferSize, format: format) { buffer, _ in
+        engine.mainMixerNode.installTap(onBus: 0, bufferSize: bufferSize, format: nil) { buffer, _ in
             // macOS delivers tap buffers in ~100 ms chunks. One spectrum
             // per chunk made the visualizer feel sluggish, so analyze the
             // chunk every 512 samples (~12 ms) and let the meter play
