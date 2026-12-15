@@ -49,7 +49,7 @@ nonisolated enum WaveformExtractor {
     }
 
     private static func extractPeaksBlocking(url: URL, bucketCount: Int) throws -> [Float] {
-        let file = try AVAudioFile(forReading: url)
+        let file = try AVAudioFile(forReading: AudioURL.readable(url))
         let format = file.processingFormat
         let totalFrames = Int(file.length)
         guard totalFrames > 0, format.channelCount > 0 else { throw ExtractError.emptyFile }
@@ -144,5 +144,46 @@ nonisolated enum WaveformDiskCache {
 
     static func clear() {
         try? FileManager.default.removeItem(at: directory)
+    }
+}
+
+/// Some files lie about their format in the extension (e.g. an AAC/M4A
+/// file named `.mp3` - Rekordbox sniffs and plays it fine). macOS's audio
+/// readers trust the extension and refuse such files, so: look at the
+/// first bytes, and if they disagree with the extension, open the file
+/// through a temporary symlink with the right extension. Nothing on the
+/// USB is touched or copied.
+nonisolated enum AudioURL {
+    private static let lock = NSLock()
+    private static var cache: [URL: URL] = [:]
+
+    static func readable(_ url: URL) -> URL {
+        lock.lock(); if let hit = cache[url] { lock.unlock(); return hit }; lock.unlock()
+        var result = url
+        if let real = sniffedExtension(url), real != url.pathExtension.lowercased(),
+           !(real == "aiff" && url.pathExtension.lowercased() == "aif") {
+            let dir = FileManager.default.temporaryDirectory.appendingPathComponent("crossfade-links", isDirectory: true)
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            let link = dir.appendingPathComponent("\(UUID().uuidString).\(real)")
+            if (try? FileManager.default.createSymbolicLink(at: link, withDestinationURL: url)) != nil {
+                result = link
+            }
+        }
+        lock.lock(); cache[url] = result; lock.unlock()
+        return result
+    }
+
+    private static func sniffedExtension(_ url: URL) -> String? {
+        guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
+        defer { try? handle.close() }
+        guard let data = try? handle.read(upToCount: 12), data.count >= 12 else { return nil }
+        let b = [UInt8](data)
+        func ascii(_ r: Range<Int>) -> String { String(bytes: b[r], encoding: .ascii) ?? "" }
+        if ascii(4..<8) == "ftyp" { return "m4a" }
+        if ascii(0..<3) == "ID3" || (b[0] == 0xFF && (b[1] & 0xE0) == 0xE0) { return "mp3" }
+        if ascii(0..<4) == "RIFF", ascii(8..<12) == "WAVE" { return "wav" }
+        if ascii(0..<4) == "FORM" { return "aiff" }
+        if ascii(0..<4) == "fLaC" { return "flac" }
+        return nil
     }
 }

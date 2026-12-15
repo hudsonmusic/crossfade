@@ -86,6 +86,16 @@ def _parse_key(name) -> dict | None:
     return parse_key_label(name) if name else None
 
 
+def _iso(value) -> str | None:
+    """Rekordbox dates arrive as datetime, date or "YYYY-MM-DD" text."""
+    if not value:
+        return None
+    if hasattr(value, "isoformat"):
+        return value.isoformat()[:19]
+    text = str(value).strip()
+    return text[:19] or None
+
+
 def _attr(obj, name: str):
     """A field that may not exist (pyrekordbox / export versions differ)
     or may raise when its related row is missing."""
@@ -158,6 +168,7 @@ class _UsbLibrary:
             "album": self.albums.get(c.album_id) or None,
             "label": self.labels.get(c.label_id) or None,
             "year": c.releaseYear or None,
+            "date_added": _iso(c.dateAdded),
             "artwork_path": self._artwork(self.images.get(c.image_id)),
         }
         anlz = (c.analysisDataFilePath or "").lstrip("/")
@@ -234,6 +245,7 @@ class _DesktopLibrary:
             "album": _attr(c, "AlbumName"),
             "label": _attr(c, "LabelName"),
             "year": _attr(c, "ReleaseYear") or None,
+            "date_added": _iso(_attr(c, "StockDate") or _attr(c, "created_at")),
             "artwork_path": self._artwork(_attr(c, "ImagePath")),
         }
         try:

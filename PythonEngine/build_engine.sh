@@ -31,6 +31,9 @@ pyinstaller --onedir --clean --noconfirm \
 DEST="../CrossFade/PythonEngine"
 mkdir -p "$DEST"
 rm -rf "$DEST/crossfade-engine" "$DEST/crossfade-engine.bundle"
+# Stray copies ("crossfade-engine 2.bundle" from Finder/iCloud conflicts)
+# would be shipped inside the app too - doubling its size.
+find "$DEST" -maxdepth 1 -name 'crossfade-engine *.bundle' -exec rm -rf {} +
 cp -R dist/crossfade-engine "$DEST/crossfade-engine.bundle"
 chmod +x "$DEST/crossfade-engine.bundle/crossfade-engine"
 

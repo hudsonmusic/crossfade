@@ -1,148 +1,330 @@
 import SwiftUI
 
-/// Persistent bottom player bar: shows whatever track is currently
-/// selected (single-click in the Library or Setlist), with waveform,
-/// play/pause, live visualizer, and a scrubber. Nothing plays until a
-/// track is selected - the bar is simply absent until then.
+/// Persistent bottom player: shows whatever track is selected (Library,
+/// Setlist, suggestions...). Two layouts (Preferences > Playback, or the
+/// toggle button in the bar):
+/// - Compact: one row, overview waveform + phrase strip.
+/// - Deck: Rekordbox-style - whole-track 3-band overview on top, a
+///   zoomed scrolling 3-band waveform with beat grid, phrase markers and
+///   bar counter below.
+/// Audio streams from where the file lives (e.g. the USB), never copied.
 struct PreviewBar: View {
     @EnvironmentObject var previewStore: PreviewStore
     @EnvironmentObject var library: LibraryStore
     @StateObject private var player = AudioPlayerService()
     @State private var peaks: [Float] = []
+    @State private var bands: BandWaveform?
+    @State private var bandsTrackID: String?
+    @State private var peaksTrackID: String?
     @State private var isLoadingWaveform = false
-    @State private var waveformCache: [String: [Float]] = [:]
+    /// 0 = compact, 1 = deck. Tweened by hand, frame by frame, rather than
+    /// with a SwiftUI animation: the split view above is AppKit-backed and
+    /// only follows real layout passes, so with a SwiftUI animation it
+    /// jumped to its final size while the player was still moving.
+    @State private var deckAmount: CGFloat = PlayerStyle.current == .deck ? 1 : 0
+    @State private var tween: Task<Void, Never>?
     @AppStorage(Prefs.autoPlay) private var autoPlay = false
     @AppStorage(Prefs.keepPlayingOnArrow) private var keepPlaying = true
     @AppStorage(Prefs.previewStart) private var previewStart: PreviewStart = .beginning
+    @AppStorage(Prefs.playerStyle) private var style: PlayerStyle = .compact
+    @AppStorage(Prefs.deckZoomBars) private var zoomBars = 16
 
     var body: some View {
-        if let track = previewStore.selectedTrack {
-            let latest = library.latest(track)
-            HStack(spacing: 14) {
-                Button {
+        Group {
+            if let track = previewStore.selectedTrack {
+                let latest = library.latest(track)
+                playerLayout(latest)
+                .padding(.horizontal, 16)
+                .padding(.vertical, 10)
+                .background(.ultraThinMaterial)
+                .overlay(alignment: .top) {
+                    Rectangle().fill(Theme.hairline).frame(height: 1)
+                }
+                .task(id: track.id) {
+                    // Read before load() stops the previous track.
+                    let wasPlaying = player.isPlaying
+                    loadAudio(library.latest(track), resume: autoPlay || (keepPlaying && wasPlaying))
+                }
+                .task(id: "\(track.id)|\(style.rawValue)") {
+                    await loadWaveform(library.latest(track))
+                }
+                .onChange(of: previewStore.playPauseRequests) { _, _ in
                     player.togglePlayPause()
-                } label: {
-                    Image(systemName: player.isPlaying ? "pause.fill" : "play.fill")
-                        .font(.system(size: 15, weight: .bold))
-                        .foregroundStyle(.black)
-                        .frame(width: 36, height: 36)
-                        .background(Circle().fill(Theme.accent))
-                        .shadow(color: Theme.accent.opacity(player.isPlaying ? 0.5 : 0), radius: 8)
                 }
-                .buttonStyle(.plain)
-                .disabled(player.loadError != nil)
-                .help("Play / pause")
-
-                TrackArt(track: latest, size: 44, glow: player.isPlaying, embedded: true)
-
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(track.title).font(.system(size: 13, weight: .semibold)).lineLimit(1)
-                    Text(track.artist).font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1)
-                    HStack(spacing: 6) {
-                        KeyBadge(key: latest.key)
-                        BPMLabel(bpm: latest.bpm).frame(width: nil)
-                        Text("BPM").font(.system(size: 9, weight: .bold)).foregroundStyle(.tertiary)
-                    }
+                .onChange(of: player.isPlaying) { _, playing in
+                    previewStore.isPlaying = playing
                 }
-                .frame(width: 190, alignment: .leading)
+                .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+        }
+        .animation(.spring(response: 0.42, dampingFraction: 0.86), value: previewStore.selectedTrack == nil)
+        .onChange(of: style) { _, newStyle in animateDeck(to: newStyle == .deck ? 1 : 0) }
+    }
 
-                VStack(spacing: 4) {
-                    Group {
-                        if isLoadingWaveform {
-                            ProgressView().controlSize(.small)
-                        } else if let error = player.loadError {
-                            Label("Can't play: \(error)", systemImage: "exclamationmark.triangle.fill")
-                                .font(.caption)
-                                .foregroundStyle(Theme.ok)
-                        } else {
-                            WaveformView(
-                                peaks: peaks,
-                                progress: player.duration > 0 ? player.currentTime / player.duration : 0,
-                                onSeek: { fraction in player.seek(to: fraction * player.duration) }
-                            )
+    // MARK: - Layout
+
+    /// One layout for both styles: the header row stays put and the deck
+    /// section below grows / shrinks (clipped, faded) when you switch -
+    /// so minimizing and expanding animate smoothly instead of swapping
+    /// one view for another.
+    private func playerLayout(_ track: Track) -> some View {
+        let deck = style == .deck
+        let amount = deckAmount
+        let grid = BeatGrid(phrases: track.phrases, bpm: track.bpm)
+        return VStack(spacing: 0) {
+            HStack(spacing: 14) {
+                playButton
+                TrackArt(track: track, size: 44, glow: player.isPlaying, embedded: true)
+                titleBlock(track).frame(width: 200, alignment: .leading)
+                ZStack {
+                    compactWaveform(track)
+                        .opacity(Double(max(0, 1 - amount * 2)))
+                        .allowsHitTesting(!deck)
+                    HStack {
+                        Spacer(minLength: 0)
+                        VStack(alignment: .trailing, spacing: 1) {
+                            Text(timeString(player.currentTime))
+                                .font(.system(size: 15, weight: .semibold).monospacedDigit())
+                            Text("-" + timeString(max(0, player.duration - player.currentTime)))
+                                .font(.system(size: 11).monospacedDigit())
+                                .foregroundStyle(.secondary)
                         }
                     }
-                    .frame(height: 34)
-                    // Same timeline as the waveform, so phrases line up with it.
-                    if let phrases = latest.phrases, !phrases.isEmpty, player.loadError == nil {
-                        PhraseStripView(phrases: phrases, duration: player.duration)
-                            .frame(height: 5)
-                    }
-                    HStack {
-                        Text(timeString(player.currentTime))
-                        Spacer()
-                        Text("-" + timeString(max(0, player.duration - player.currentTime)))
-                    }
-                    .font(.system(size: 10).monospacedDigit())
-                    .foregroundStyle(.secondary)
+                    .opacity(Double(max(0, amount * 2 - 1)))
                 }
                 .frame(maxWidth: .infinity)
-
-                VisualizerView(levels: player.levels, isActive: player.isPlaying)
-                    .frame(width: 80, height: 30)
-
-                Button {
-                    player.stop()
-                    previewStore.selectedTrack = nil
-                } label: {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 10, weight: .bold))
-                        .foregroundStyle(.secondary)
-                        .frame(width: 22, height: 22)
-                        .background(Circle().fill(Theme.panelStrong))
+                Isolated {
+                    VisualizerView(meter: player.meter, isActive: player.isPlaying,
+                                   timeNow: { player.timeNow() }, barCount: 28)
                 }
-                .buttonStyle(.plain)
-                .help("Close the player")
+                    .frame(width: 140, height: 40)
+                styleToggle
+                closeButton
             }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 10)
-            .background(.ultraThinMaterial)
-            .overlay(alignment: .top) {
-                Rectangle().fill(Theme.hairline).frame(height: 1)
-            }
-            .task(id: track.id) {
-                // Read before load() stops the previous track.
-                let wasPlaying = player.isPlaying
-                await loadTrack(library.latest(track), resume: autoPlay || (keepPlaying && wasPlaying))
-            }
-            .onChange(of: previewStore.playPauseRequests) { _, _ in
-                player.togglePlayPause()
-            }
-            .onChange(of: player.isPlaying) { _, playing in
-                previewStore.isPlaying = playing
+            deckSection(track, grid: grid, visible: deck)
+                .frame(height: Self.deckHeight)
+                .padding(.top, 10)
+                .frame(height: (Self.deckHeight + 10) * amount, alignment: .top)
+                .clipped()
+                .opacity(Double(min(1, amount * 1.6)))
+                .allowsHitTesting(deck)
+        }
+    }
+
+    private static let deckHeight: CGFloat = 163
+
+    /// Ease the deck open/closed over ~0.42 s, one real layout per display
+    /// frame, so everything above (setlist, Suggested Next) moves with it.
+    private func animateDeck(to target: CGFloat) {
+        tween?.cancel()
+        let start = deckAmount
+        guard start != target else { return }
+        let duration = 0.42
+        tween = Task { @MainActor in
+            let began = ProcessInfo.processInfo.systemUptime
+            while !Task.isCancelled {
+                let t = min(1, (ProcessInfo.processInfo.systemUptime - began) / duration)
+                // ease-in-out (smootherstep): no jolt at either end
+                let e = t * t * t * (t * (t * 6 - 15) + 10)
+                var tx = Transaction(); tx.disablesAnimations = true
+                withTransaction(tx) { deckAmount = start + (target - start) * CGFloat(e) }
+                if t >= 1 { break }
+                try? await Task.sleep(nanoseconds: 8_000_000)
             }
         }
     }
 
-    /// Audio starts straight away; the waveform draws when ready (from
-    /// the disk cache when the song was opened before) - playback never
-    /// waits for it. Audio is streamed from where the file lives (e.g.
-    /// the USB), never copied.
-    private func loadTrack(_ track: Track, resume: Bool) async {
+    private func compactWaveform(_ track: Track) -> some View {
+        VStack(spacing: 4) {
+            Group {
+                if let error = player.loadError {
+                    errorLabel(error)
+                } else if isLoadingWaveform && peaks.isEmpty {
+                    ProgressView().controlSize(.small)
+                } else {
+                    PlayheadTimeline(player: player, active: style == .compact) { t in
+                        WaveformView(
+                            peaks: peaks,
+                            progress: player.duration > 0 ? t / player.duration : 0,
+                            onSeek: { fraction in player.seek(to: fraction * player.duration) }
+                        )
+                    }
+                    .transition(.opacity)
+                }
+            }
+            .frame(height: 34)
+            .animation(.easeOut(duration: 0.25), value: peaks.isEmpty)
+            if let phrases = track.phrases, !phrases.isEmpty, player.loadError == nil {
+                PhraseStripView(phrases: phrases, duration: player.duration).frame(height: 5)
+            }
+            timeRow
+        }
+    }
+
+    private func deckSection(_ track: Track, grid: BeatGrid?, visible: Bool) -> some View {
+        let windowSeconds = Double(zoomBars * 4) * (grid?.secondsPerBeat ?? 0.48)
+        return VStack(spacing: 8) {
+            if let error = player.loadError {
+                errorLabel(error).frame(maxHeight: .infinity)
+            } else {
+                VStack(spacing: 3) {
+                    PlayheadTimeline(player: player, active: visible) { t in
+                        BandOverviewView(
+                            trackID: track.id,
+                            bands: bands,
+                            duration: player.duration,
+                            progress: player.duration > 0 ? t / player.duration : 0,
+                            windowSeconds: windowSeconds,
+                            onSeek: { player.seek(to: $0) }
+                        )
+                    }
+                    .frame(height: 30)
+                    if let phrases = track.phrases, !phrases.isEmpty {
+                        PhraseStripView(phrases: phrases, duration: player.duration).frame(height: 4)
+                    }
+                }
+                Isolated {
+                    ScrollingWaveformView(
+                        bands: bands,
+                        grid: grid,
+                        phrases: track.phrases ?? [],
+                        duration: player.duration,
+                        // Hidden (minimized): stop redrawing every frame.
+                        isPlaying: player.isPlaying && visible,
+                        currentTime: player.currentTime,
+                        timeNow: { player.timeNow() },
+                        zoomBars: $zoomBars,
+                        onSeek: { player.seek(to: $0) }
+                    )
+                }
+                .frame(maxHeight: .infinity)
+                .overlay {
+                    if bands == nil && isLoadingWaveform {
+                        ProgressView().controlSize(.small)
+                    }
+                }
+                .animation(.easeOut(duration: 0.3), value: bands == nil)
+            }
+        }
+    }
+
+    // MARK: - Pieces
+
+    private var playButton: some View {
+        Button {
+            player.togglePlayPause()
+        } label: {
+            Image(systemName: player.isPlaying ? "pause.fill" : "play.fill")
+                .font(.system(size: 15, weight: .bold))
+                .foregroundStyle(.black)
+                .contentTransition(.symbolEffect(.replace))
+                .frame(width: 36, height: 36)
+                .background(Circle().fill(Theme.accent))
+                .shadow(color: Theme.accent.opacity(player.isPlaying ? 0.55 : 0), radius: 9)
+                .animation(.easeInOut(duration: 0.5), value: player.isPlaying)
+        }
+        .buttonStyle(.plain)
+        .disabled(player.loadError != nil)
+        .help("Play / pause (Space)")
+    }
+
+    private func titleBlock(_ track: Track) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(track.title).font(.system(size: 13, weight: .semibold)).lineLimit(1)
+            Text(track.artist).font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1)
+            HStack(spacing: 6) {
+                KeyBadge(key: track.key)
+                BPMLabel(bpm: track.bpm).frame(width: nil)
+                Text("BPM").font(.system(size: 9, weight: .bold)).foregroundStyle(.tertiary)
+            }
+        }
+        .id(track.id)
+        .transition(.opacity)
+    }
+
+    private var timeRow: some View {
+        HStack {
+            Text(timeString(player.currentTime))
+            Spacer()
+            Text("-" + timeString(max(0, player.duration - player.currentTime)))
+        }
+        .font(.system(size: 10).monospacedDigit())
+        .foregroundStyle(.secondary)
+    }
+
+    private func errorLabel(_ error: String) -> some View {
+        Label("Can't play: \(error)", systemImage: "exclamationmark.triangle.fill")
+            .font(.caption)
+            .foregroundStyle(Theme.ok)
+    }
+
+    private var styleToggle: some View {
+        Button {
+            style = style == .deck ? .compact : .deck
+        } label: {
+            Image(systemName: style == .deck ? "rectangle.compress.vertical" : "rectangle.expand.vertical")
+                .font(.system(size: 10, weight: .bold))
+                .foregroundStyle(.secondary)
+                .frame(width: 22, height: 22)
+                .background(Circle().fill(Theme.panelStrong))
+        }
+        .buttonStyle(.plain)
+        .help(style == .deck ? "Compact player" : "Deck player (Rekordbox-style)")
+    }
+
+    private var closeButton: some View {
+        Button {
+            player.stop()
+            previewStore.selectedTrack = nil
+        } label: {
+            Image(systemName: "xmark")
+                .font(.system(size: 10, weight: .bold))
+                .foregroundStyle(.secondary)
+                .frame(width: 22, height: 22)
+                .background(Circle().fill(Theme.panelStrong))
+        }
+        .buttonStyle(.plain)
+        .help("Close the player")
+    }
+
+    // MARK: - Loading
+
+    /// Audio starts straight away; waveforms draw when ready (from the
+    /// disk cache when the song was opened before) - playback never waits.
+    private func loadAudio(_ track: Track, resume: Bool) {
         guard !track.filePath.isEmpty else {
             player.stop()
             player.loadError = "No local file for this track"
             return
         }
-        let url = URL(fileURLWithPath: track.filePath)
-        player.load(url: url)
+        player.load(url: URL(fileURLWithPath: track.filePath))
         guard player.loadError == nil else { return }
         let start = previewStart.startTime(for: track)
         if start > 0 { player.seek(to: start) }
         if resume { player.togglePlayPause() }
+    }
 
-        if let cached = waveformCache[track.id] {
-            peaks = cached
-            return
-        }
+    private func loadWaveform(_ track: Track) async {
+        guard !track.filePath.isEmpty else { peaks = []; bands = nil; return }
+        let url = URL(fileURLWithPath: track.filePath)
         isLoadingWaveform = true
         defer { isLoadingWaveform = false }
-        do {
-            let extracted = try await WaveformExtractor.extractPeaks(url: url)
-            peaks = extracted
-            waveformCache[track.id] = extracted
-        } catch {
+        // Each style's waveform is kept per track, so switching between
+        // compact and deck for the same song is instant.
+        if style == .deck {
+            if bandsTrackID == track.id, bands != nil { return }
+            bands = nil
+            let loaded = try? await BandWaveform.load(url: url)
+            guard !Task.isCancelled else { return }
+            bandsTrackID = track.id
+            withAnimation(.easeOut(duration: 0.3)) { bands = loaded }
+        } else {
+            if peaksTrackID == track.id, !peaks.isEmpty { return }
             peaks = []
+            let loaded = (try? await WaveformExtractor.extractPeaks(url: url)) ?? []
+            guard !Task.isCancelled else { return }
+            peaksTrackID = track.id
+            withAnimation(.easeOut(duration: 0.3)) { peaks = loaded }
         }
     }
 
@@ -150,5 +332,23 @@ struct PreviewBar: View {
         guard time.isFinite, time >= 0 else { return "0:00" }
         let total = Int(time)
         return String(format: "%d:%02d", total / 60, total % 60)
+    }
+}
+
+/// Redraws only its content at display rate while playing, so the player
+/// itself doesn't rebuild every frame (the published clock only ticks once
+/// a second). Hidden/paused: no redraws at all.
+private struct PlayheadTimeline<Content: View>: View {
+    @ObservedObject var player: AudioPlayerService
+    var active: Bool
+    @ViewBuilder var content: (TimeInterval) -> Content
+
+    var body: some View {
+        let playing = player.isPlaying && active
+        Isolated {
+            TimelineView(.animation(minimumInterval: 1 / 30, paused: !playing)) { _ in
+                content(player.isPlaying ? player.timeNow() : player.currentTime)
+            }
+        }
     }
 }

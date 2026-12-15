@@ -7,6 +7,16 @@ import AppKit
 nonisolated enum Theme {
     /// User-chosen accent (Preferences → Appearance); violet by default.
     static var accent: Color { AccentChoice.current.color }
+
+    /// Linear blend between two colors (t = 0...1).
+    static func mix(_ a: Color, _ b: Color, _ t: Double) -> Color {
+        let ca = NSColor(a).usingColorSpace(.sRGB) ?? .white
+        let cb = NSColor(b).usingColorSpace(.sRGB) ?? .white
+        let t = CGFloat(min(max(t, 0), 1))
+        return Color(red: ca.redComponent + (cb.redComponent - ca.redComponent) * t,
+                     green: ca.greenComponent + (cb.greenComponent - ca.greenComponent) * t,
+                     blue: ca.blueComponent + (cb.blueComponent - ca.blueComponent) * t)
+    }
     static let panel = Color.white.opacity(0.045)
     static let panelStrong = Color.white.opacity(0.07)
     static let hairline = Color.white.opacity(0.08)
@@ -146,6 +156,8 @@ struct RowBackground: ViewModifier {
                 RoundedRectangle(cornerRadius: 8)
                     .strokeBorder(selected ? Theme.accent.opacity(0.55) : Color.clear, lineWidth: 1)
             )
+            .animation(.easeOut(duration: 0.18), value: selected)
+            .animation(.easeOut(duration: 0.15), value: hovering)
             .onHover { hovering = $0 }
     }
 }
@@ -183,7 +195,8 @@ struct TrackArt: View {
         .frame(width: size, height: size)
         .clipShape(RoundedRectangle(cornerRadius: size * 0.22))
         .overlay(RoundedRectangle(cornerRadius: size * 0.22).strokeBorder(.white.opacity(0.12), lineWidth: 0.5))
-        .shadow(color: glow ? base.opacity(0.55) : .clear, radius: size * 0.3)
+        .shadow(color: base.opacity(glow ? 0.55 : 0), radius: size * 0.3)
+        .animation(.easeInOut(duration: 0.9), value: glow)
         .task(id: "\(track.id)|\(showArtwork)") { await loadCover() }
     }
 
@@ -203,7 +216,7 @@ struct TrackArt: View {
             image = await ArtworkLoader.embedded(inAudioAt: track.filePath, pixels: pixels)
         }
         guard !Task.isCancelled, let image else { return }
-        withAnimation(.easeOut(duration: 0.15)) { cover = image }
+        withAnimation(.easeOut(duration: 0.35)) { cover = image }
     }
 
     @ViewBuilder private var generated: some View {
@@ -237,23 +250,113 @@ struct TrackArt: View {
     }
 }
 
-/// Little animated equalizer shown on the row that's playing.
-struct NowPlayingBars: View {
+/// Little animated equalizer shown on the row that's playing. Core
+/// Animation layers (not a SwiftUI timeline), so macOS animates them in the
+/// render server: no per-frame work in the app, no relayout of the list.
+struct NowPlayingBars: NSViewRepresentable {
     var color: Color = Theme.accent
-    @State private var phase = false
 
-    var body: some View {
-        HStack(alignment: .bottom, spacing: 1.5) {
-            ForEach(0..<3, id: \.self) { i in
-                RoundedRectangle(cornerRadius: 1)
-                    .fill(color)
-                    .frame(width: 2.5, height: phase ? [10, 5, 8][i] : [4, 10, 5][i])
-                    .animation(.easeInOut(duration: [0.42, 0.33, 0.5][i]).repeatForever(autoreverses: true), value: phase)
-            }
+    func makeNSView(context: Context) -> NSView {
+        let view = NSView(frame: NSRect(x: 0, y: 0, width: 11.5, height: 11))
+        view.wantsLayer = true
+        let durations: [CFTimeInterval] = [0.9, 0.7, 1.1]
+        let shapes: [[CGFloat]] = [[0.45, 1.0, 0.3, 0.8, 0.55, 0.45],
+                                   [0.9, 0.35, 0.7, 0.25, 1.0, 0.9],
+                                   [0.3, 0.75, 1.0, 0.5, 0.65, 0.3]]
+        for i in 0..<3 {
+            let bar = CALayer()
+            bar.anchorPoint = CGPoint(x: 0.5, y: 0) // grow up from the bottom
+            bar.frame = CGRect(x: CGFloat(i) * 4.5, y: 0, width: 2.5, height: 11)
+            bar.cornerRadius = 1
+            let anim = CAKeyframeAnimation(keyPath: "transform.scale.y")
+            anim.values = shapes[i].map { 0.27 + 0.73 * $0 }
+            anim.duration = durations[i]
+            anim.repeatCount = .infinity
+            anim.calculationMode = .cubic
+            bar.add(anim, forKey: "eq")
+            view.layer?.addSublayer(bar)
         }
-        .frame(height: 11, alignment: .bottom)
-        .onAppear { phase = true }
+        return view
     }
+
+    func updateNSView(_ view: NSView, context: Context) {
+        let cg = NSColor(color).cgColor
+        view.layer?.sublayers?.forEach { $0.backgroundColor = cg }
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView: NSView, context: Context) -> CGSize? {
+        CGSize(width: 11.5, height: 11)
+    }
+}
+
+/// Runs its content in its own small SwiftUI host. Per-frame redraws
+/// inside (visualizer, playheads) then only touch that piece, instead of
+/// re-laying out the whole window on every frame.
+struct Isolated<Content: View>: NSViewRepresentable {
+    var content: Content
+    init(@ViewBuilder _ content: () -> Content) { self.content = content() }
+
+    func makeNSView(context: Context) -> NSHostingView<Content> {
+        let host = NSHostingView(rootView: content)
+        host.sizingOptions = []
+        return host
+    }
+
+    func updateNSView(_ host: NSHostingView<Content>, context: Context) {
+        host.rootView = content
+    }
+}
+
+/// Slow "breathing" radial glow, animated by Core Animation in the render
+/// server (a SwiftUI repeating animation recomputes the window every frame).
+private struct BreathingGlow: NSViewRepresentable {
+    var color: Color
+    var breathing: Bool
+
+    func makeNSView(context: Context) -> NSView {
+        let view = NSView()
+        view.wantsLayer = true
+        let glow = CAGradientLayer()
+        glow.type = .radial
+        glow.startPoint = CGPoint(x: 0.5, y: 0.5)
+        glow.endPoint = CGPoint(x: 1, y: 1)
+        glow.anchorPoint = CGPoint(x: 1, y: 0) // bottom-right corner (layer y is up)
+        view.layer?.addSublayer(glow)
+        context.coordinator.glow = glow
+        return view
+    }
+
+    func updateNSView(_ view: NSView, context: Context) {
+        guard let glow = context.coordinator.glow else { return }
+        CATransaction.begin(); CATransaction.setDisableActions(true)
+        // Circle of radius 620pt centered on the bottom-right corner.
+        let r: CGFloat = 620
+        glow.bounds = CGRect(x: 0, y: 0, width: r * 2, height: r * 2)
+        glow.position = CGPoint(x: view.bounds.maxX + r, y: view.bounds.minY - r)
+        glow.anchorPoint = CGPoint(x: 0.5, y: 0.5)
+        glow.colors = [NSColor(color).withAlphaComponent(0.16).cgColor, NSColor.clear.cgColor]
+        CATransaction.commit()
+
+        let running = glow.animation(forKey: "breathe") != nil
+        if breathing, !running {
+            let scale = CABasicAnimation(keyPath: "transform.scale")
+            scale.fromValue = 0.84; scale.toValue = 1.0
+            let fade = CABasicAnimation(keyPath: "opacity")
+            fade.fromValue = 0.65; fade.toValue = 1.0
+            let group = CAAnimationGroup()
+            group.animations = [scale, fade]
+            group.duration = 2.5
+            group.autoreverses = true
+            group.repeatCount = .infinity
+            group.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+            glow.add(group, forKey: "breathe")
+        } else if !breathing, running {
+            glow.removeAnimation(forKey: "breathe")
+        }
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+    final class Coordinator { var glow: CAGradientLayer? }
 }
 
 /// Soft colored glow behind the main content: accent in one corner, the
@@ -261,19 +364,31 @@ struct NowPlayingBars: View {
 struct AmbientBackground: View {
     var trackColor: Color?
     var playing: Bool
+    /// 0...1, eased toward 1 while playing and back to 0 when paused, so
+    /// the glow fades in and out instead of snapping.
+    @State private var glow: Double = 0
     @State private var breathe = false
 
     var body: some View {
         ZStack {
             Color(red: 0.075, green: 0.078, blue: 0.09)
-            RadialGradient(colors: [Theme.accent.opacity(0.16), .clear],
+            RadialGradient(colors: [Theme.accent.opacity(0.14), .clear],
                            center: .topLeading, startRadius: 10, endRadius: 520)
-            RadialGradient(colors: [(trackColor ?? Theme.accent).opacity(playing ? (breathe ? 0.2 : 0.12) : 0.1), .clear],
+            // Resting glow (always there, follows the selected track's key).
+            RadialGradient(colors: [(trackColor ?? Theme.accent).opacity(0.09), .clear],
                            center: .bottomTrailing, startRadius: 10, endRadius: 620)
-                .animation(.easeInOut(duration: 2.2).repeatForever(autoreverses: true), value: breathe)
-                .animation(.easeInOut(duration: 0.8), value: trackColor)
+            // Playing glow: fades in, breathes slowly, fades out.
+            // Playing glow: fades in (SwiftUI, once), breathes (Core
+            // Animation, off the main thread), fades out.
+            BreathingGlow(color: trackColor ?? Theme.accent, breathing: breathe)
+            .opacity(glow)
         }
+        .animation(.easeInOut(duration: 1.0), value: trackColor)
         .ignoresSafeArea()
-        .onAppear { breathe = true }
+        .onAppear { glow = playing ? 1 : 0; breathe = playing }
+        .onChange(of: playing) { _, now in
+            withAnimation(.easeInOut(duration: now ? 1.4 : 1.8)) { glow = now ? 1 : 0 }
+            breathe = now
+        }
     }
 }

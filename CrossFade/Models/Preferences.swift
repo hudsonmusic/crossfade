@@ -7,6 +7,8 @@ nonisolated enum Prefs {
     static let autoPlay = "pref.autoPlay"                      // Bool, false
     static let previewStart = "pref.previewStart"              // PreviewStart, .beginning
     static let keepPlayingOnArrow = "pref.keepPlayingOnArrow"  // Bool, true
+    static let playerStyle = "pref.playerStyle"                // PlayerStyle, .compact
+    static let deckZoomBars = "pref.deckZoomBars"              // Int, 16
     // Library
     static let keyNotation = "pref.keyNotation"                // KeyNotation, .camelot
     static let mixableBpmRange = "pref.mixableBpmRange"        // Double (BPM), 6
@@ -24,12 +26,26 @@ nonisolated enum Prefs {
     static let showMixPlans = "pref.showMixPlans"              // Bool, true
     // Appearance
     static let accent = "pref.accent"                          // AccentChoice, .violet
+    // Updates
+    static let autoUpdate = "pref.autoUpdate"                  // Bool, true
 
     static func bool(_ key: String, default value: Bool) -> Bool {
         UserDefaults.standard.object(forKey: key) as? Bool ?? value
     }
 
     static func string(_ key: String) -> String? { UserDefaults.standard.string(forKey: key) }
+}
+
+enum PlayerStyle: String, CaseIterable, Identifiable {
+    case compact, deck
+    var id: String { rawValue }
+    var label: String {
+        switch self {
+        case .compact: return "Compact"
+        case .deck: return "Deck (Rekordbox-style)"
+        }
+    }
+    static var current: PlayerStyle { PlayerStyle(rawValue: Prefs.string(Prefs.playerStyle) ?? "") ?? .compact }
 }
 
 enum PreviewStart: String, CaseIterable, Identifiable {

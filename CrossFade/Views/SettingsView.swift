@@ -13,7 +13,7 @@ struct SettingsView: View {
             MixingSettings()
                 .tabItem { Label("Mixing", systemImage: "arrow.triangle.merge") }
             AppearanceSettings()
-                .tabItem { Label("Appearance", systemImage: "paintpalette") }
+                .tabItem { Label("General", systemImage: "gearshape") }
         }
         .frame(width: 520)
         .preferredColorScheme(.dark)
@@ -24,9 +24,18 @@ private struct PlaybackSettings: View {
     @AppStorage(Prefs.autoPlay) private var autoPlay = false
     @AppStorage(Prefs.keepPlayingOnArrow) private var keepPlaying = true
     @AppStorage(Prefs.previewStart) private var previewStart: PreviewStart = .beginning
+    @AppStorage(Prefs.playerStyle) private var playerStyle: PlayerStyle = .compact
 
     var body: some View {
         Form {
+            Section {
+                Picker("Player", selection: $playerStyle) {
+                    ForEach(PlayerStyle.allCases) { Text($0.label).tag($0) }
+                }
+            } footer: {
+                Text("Deck shows a whole-track overview plus a zoomed, scrolling 3-band waveform (lows blue, mids orange, highs white) with bar lines, phrase markers and a bar counter. Drag it to scrub.")
+                    .foregroundStyle(.secondary)
+            }
             Section {
                 Toggle("Play as soon as a track is selected", isOn: $autoPlay)
                 Toggle("Keep playing when moving to another track with ↑ / ↓", isOn: $keepPlaying)
@@ -160,9 +169,21 @@ private struct MixingSettings: View {
 
 private struct AppearanceSettings: View {
     @AppStorage(Prefs.accent) private var accent: AccentChoice = .violet
+    @AppStorage(Prefs.autoUpdate) private var autoUpdate = true
 
     var body: some View {
         Form {
+            Section {
+                Toggle("Check for updates automatically", isOn: $autoUpdate)
+                    .onChange(of: autoUpdate) { _, on in if on { Updater.shared.startAutomaticChecks() } }
+                LabeledContent("Version", value: Updater.currentVersion)
+                Button("Check Now") { Task { await Updater.shared.check(userInitiated: true) } }
+            } header: {
+                Text("Updates")
+            } footer: {
+                Text("New versions come from Crossfade's GitHub Releases. Updates are only installed if they're signed by the same developer as this copy.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
             Section("Accent color") {
                 HStack(spacing: 14) {
                     ForEach(AccentChoice.allCases) { choice in

@@ -5,7 +5,8 @@ struct LibraryView: View {
     @EnvironmentObject var library: LibraryStore
     @EnvironmentObject var setlist: SetlistStore
     @EnvironmentObject var previewStore: PreviewStore
-    @State private var sortField: SortField = .title
+    @AppStorage("pref.librarySort") private var sortField: SortField = .title
+    @AppStorage("pref.librarySortReversed") private var sortReversed = false
     @State private var filterText: String = ""
     @State private var editingTrack: Track?
     @State private var isDropTargeted = false
@@ -17,8 +18,19 @@ struct LibraryView: View {
     @AppStorage(Prefs.mixableBpmRange) private var mixableBpmRange = 6.0
 
     enum SortField: String, CaseIterable, Identifiable {
-        case title = "Title", bpm = "BPM", key = "Key", energy = "Energy"
+        case recent = "Recently Added", title = "Title A–Z", artist = "Artist A–Z",
+             bpm = "BPM", key = "Key", energy = "Energy"
         var id: String { rawValue }
+        var symbol: String {
+            switch self {
+            case .recent: return "clock.arrow.circlepath"
+            case .title: return "textformat"
+            case .artist: return "person"
+            case .bpm: return "metronome"
+            case .key: return "circle.hexagongrid"
+            case .energy: return "bolt"
+            }
+        }
     }
 
     /// The last track in the active setlist, if any - what "compatible
@@ -43,12 +55,31 @@ struct LibraryView: View {
                 return lastKey.distance(to: key) < 2.0
             }
         }
+        let sorted: [Track]
         switch sortField {
-        case .title: return filtered.sorted { $0.title < $1.title }
-        case .bpm: return filtered.sorted { ($0.bpm ?? 0) < ($1.bpm ?? 0) }
-        case .key: return filtered.sorted { ($0.key?.description ?? "") < ($1.key?.description ?? "") }
-        case .energy: return filtered.sorted { ($0.vibe?.energy ?? 0) < ($1.vibe?.energy ?? 0) }
+        case .recent:
+            // Newest first; same day -> later in the library = newer.
+            let order = Dictionary(library.tracks.enumerated().map { ($1.id, $0) }, uniquingKeysWith: { a, _ in a })
+            sorted = filtered.sorted {
+                let a = $0.addedSortKey, b = $1.addedSortKey
+                return a != b ? a > b : (order[$0.id] ?? 0) > (order[$1.id] ?? 0)
+            }
+        case .title:
+            sorted = filtered.sorted { $0.title.localizedStandardCompare($1.title) == .orderedAscending }
+        case .artist:
+            sorted = filtered.sorted {
+                let c = $0.artist.localizedStandardCompare($1.artist)
+                return c != .orderedSame ? c == .orderedAscending
+                    : $0.title.localizedStandardCompare($1.title) == .orderedAscending
+            }
+        case .bpm: sorted = filtered.sorted { ($0.bpm ?? 0) < ($1.bpm ?? 0) }
+        case .key:
+            sorted = filtered.sorted {
+                ($0.key?.number ?? 99, $0.key?.isMajor == true ? 1 : 0) < ($1.key?.number ?? 99, $1.key?.isMajor == true ? 1 : 0)
+            }
+        case .energy: sorted = filtered.sorted { ($0.vibe?.energy ?? 0) < ($1.vibe?.energy ?? 0) }
         }
+        return sortReversed ? sorted.reversed() : sorted
     }
 
     private var openerTracks: [Track] {
@@ -77,13 +108,24 @@ struct LibraryView: View {
                 .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Theme.hairline, lineWidth: 0.5))
 
                 HStack(spacing: 8) {
-                    Picker("Sort", selection: $sortField) {
-                        ForEach(SortField.allCases) { Text($0.rawValue).tag($0) }
+                    Menu {
+                        Picker("Sort by", selection: $sortField) {
+                            ForEach(SortField.allCases) { field in
+                                Label(field.rawValue, systemImage: field.symbol).tag(field)
+                            }
+                        }
+                        .pickerStyle(.inline)
+                        Divider()
+                        Toggle("Reverse Order", isOn: $sortReversed)
+                    } label: {
+                        Label(sortField.rawValue, systemImage: "arrow.up.arrow.down")
+                            .font(.system(size: 11, weight: .medium))
                     }
-                    .pickerStyle(.segmented)
-                    .labelsHidden()
+                    .menuStyle(.button)
+                    .buttonStyle(.bordered)
                     .controlSize(.small)
-                    .frame(maxWidth: 230)
+                    .fixedSize()
+                    .help("Sort the library")
 
                     Spacer(minLength: 0)
 
@@ -151,7 +193,7 @@ struct LibraryView: View {
                 OpenerSuggestionsView(
                     tracks: openerTracks,
                     isLoading: isLoadingOpeners,
-                    onRefresh: { Task { await loadOpeners() } },
+                    onRefresh: { Task { await loadOpeners(shuffle: true) } },
                     onSelect: { previewStore.select($0, in: openerTracks) },
                     onAdd: { setlist.add($0) }
                 )
@@ -279,10 +321,15 @@ struct LibraryView: View {
         }
     }
 
-    private func loadOpeners() async {
+    /// First load shows the best openers; the refresh button draws a
+    /// fresh set from the top ~25 (weighted toward the best), never
+    /// repeating what's on screen.
+    private func loadOpeners(shuffle: Bool = false) async {
         isLoadingOpeners = true
         defer { isLoadingOpeners = false }
-        openerSuggestions = await library.suggestOpeners(limit: 3)
+        let fresh = await library.suggestOpeners(
+            limit: 3, shuffle: shuffle, excluding: shuffle ? openerSuggestions.map(\.id) : [])
+        withAnimation(.easeInOut(duration: 0.3)) { openerSuggestions = fresh }
     }
 }
 
@@ -374,10 +421,14 @@ struct LibraryRow: View {
             TrackArt(track: track, size: compact ? 20 : 28, glow: isPlaying)
                 .overlay {
                     if isPlaying {
-                        RoundedRectangle(cornerRadius: 6).fill(.black.opacity(0.45))
-                        NowPlayingBars(color: .white)
+                        ZStack {
+                            RoundedRectangle(cornerRadius: 6).fill(.black.opacity(0.45))
+                            NowPlayingBars(color: .white)
+                        }
+                        .transition(.opacity)
                     }
                 }
+                .animation(.easeInOut(duration: 0.35), value: isPlaying)
 
             VStack(alignment: .leading, spacing: 1) {
                 Text(track.title)

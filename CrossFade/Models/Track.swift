@@ -76,6 +76,20 @@ struct Track: Codable, Identifiable, Hashable {
     var year: Int?
     /// Cover art Rekordbox stored (e.g. on the USB) - shown from there.
     var artworkPath: String?
+    /// When the song was added to Rekordbox (or landed on disk, for
+    /// folder imports), ISO "YYYY-MM-DD[THH:MM:SS]".
+    var dateAdded: String?
+    /// When it first appeared in Crossfade's library (fallback for sorting).
+    var addedAt: Date?
+
+    /// Sort key for "Recently added": Rekordbox's date first, then when
+    /// Crossfade first saw it. Rekordbox dates are day-only, so ties keep
+    /// library order (see LibraryView).
+    var addedSortKey: String {
+        if let dateAdded { return dateAdded }
+        if let addedAt { return ISO8601DateFormatter.string(from: addedAt, timeZone: .current, formatOptions: [.withFullDate]) }
+        return ""
+    }
 
     enum TrackSource: String, Codable {
         case rekordbox

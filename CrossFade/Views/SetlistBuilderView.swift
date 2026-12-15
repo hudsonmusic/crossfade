@@ -121,7 +121,7 @@ struct SetlistBuilderView: View {
             if added { Task { await loadSuggestions() } }
             return added
         } isTargeted: { isDropTargeted = $0 }
-        .navigationTitle("\(setlist.activeName) (\(setlist.entries.count))")
+        .navigationTitle("\(setlist.activeName)\(setlist.activeIsUnsaved ? " — unsaved" : "") (\(setlist.entries.count))")
         .toolbar {
             ToolbarItem(placement: .navigation) {
                 Menu {
@@ -132,15 +132,15 @@ struct SetlistBuilderView: View {
                             if saved.id == setlist.activeId {
                                 Label(saved.name, systemImage: "checkmark")
                             } else {
-                                Text(saved.name)
+                                Text(saved.unsaved ? "\(saved.name) (unsaved)" : saved.name)
                             }
                         }
                     }
                     Divider()
-                    Button("New Setlist…") {
-                        renamingId = "new"
-                        renameText = "New Set"
+                    if setlist.activeIsUnsaved {
+                        Button("Save Set…") { renamingId = "save"; renameText = setlist.suggestedName() }
                     }
+                    Button("New Set") { setlist.startFreshSet() }
                     Button("Rename Current…") {
                         renamingId = setlist.activeId
                         renameText = setlist.activeName
@@ -188,19 +188,25 @@ struct SetlistBuilderView: View {
             }
         }
         .alert(
-            renamingId == "new" ? "New Setlist" : "Rename Setlist",
+            renamingId == "save" ? "Save Set" : renamingId == "new" ? "New Setlist" : "Rename Setlist",
             isPresented: Binding(get: { renamingId != nil }, set: { if !$0 { renamingId = nil } })
         ) {
             TextField("Name", text: $renameText)
             Button("Cancel", role: .cancel) { renamingId = nil }
-            Button(renamingId == "new" ? "Create" : "Rename") {
-                if renamingId == "new" {
+            Button(renamingId == "save" ? "Save" : renamingId == "new" ? "Create" : "Rename") {
+                if renamingId == "save" {
+                    setlist.save(as: renameText)
+                } else if renamingId == "new" {
                     setlist.createSetlist(name: renameText.isEmpty ? "New Set" : renameText)
                 } else if let id = renamingId {
                     setlist.renameSetlist(id, to: renameText)
                 }
                 renamingId = nil
             }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .saveSetRequested)) { _ in
+            renamingId = setlist.activeIsUnsaved ? "save" : setlist.activeId
+            renameText = setlist.activeIsUnsaved ? setlist.suggestedName() : setlist.activeName
         }
         .task(id: setlist.entries.count) {
             await loadSuggestions()
@@ -272,7 +278,7 @@ struct SetlistRow: View {
             HStack(spacing: 10) {
                 Group {
                     if isPlaying {
-                        NowPlayingBars(color: .black)
+                        NowPlayingBars(color: .black).transition(.opacity)
                     } else {
                         Text("\(index)")
                             .font(.system(size: 11, weight: .bold).monospacedDigit())
@@ -280,6 +286,7 @@ struct SetlistRow: View {
                     }
                 }
                 .frame(width: 22, height: 22)
+                .animation(.easeInOut(duration: 0.3), value: isPlaying)
                 .background(Circle().fill(isSelected ? Theme.accent : Theme.panelStrong))
                 TrackArt(track: entry.track, size: 32, glow: isPlaying)
                 VStack(alignment: .leading, spacing: 1) {

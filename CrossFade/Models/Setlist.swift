@@ -1,3 +1,4 @@
+import AppKit
 import Combine
 import Foundation
 import SwiftUI
@@ -52,22 +53,25 @@ struct SavedSetlist: Codable, Identifiable, Hashable {
     var name: String
     var entries: [SetlistEntry] = []
     var createdAt: Date = Date()
+    /// A working set that hasn't been saved yet. Never written to disk;
+    /// the app starts each launch with a fresh one.
+    var isDraft: Bool? = nil
+
+    var unsaved: Bool { isDraft == true }
 }
 
 @MainActor
 final class SetlistStore: ObservableObject {
     @Published var setlists: [SavedSetlist] = [] {
-        didSet { Persistence.save(setlists, to: Persistence.setlistsFile) }
-    }
-    @Published var activeId: String? {
         didSet {
-            if let activeId {
-                UserDefaults.standard.set(activeId, forKey: "activeSetlistId")
+            // Saved sets autosave as you edit them; drafts stay in memory.
+            let saved = setlists.filter { !$0.unsaved }
+            if saved != oldValue.filter({ !$0.unsaved }) {
+                Persistence.save(saved, to: Persistence.setlistsFile)
             }
         }
     }
-
-    private static let activeIdDefaultsKey = "activeSetlistId"
+    @Published var activeId: String?
 
     init() {
         if let saved = Persistence.load([SavedSetlist].self, from: Persistence.setlistsFile), !saved.isEmpty {
@@ -75,12 +79,79 @@ final class SetlistStore: ObservableObject {
         } else if let legacyEntries = Persistence.load([SetlistEntry].self, from: Persistence.setlistFile) {
             // One-time migration from the old single-setlist file.
             setlists = [SavedSetlist(name: "My Set", entries: legacyEntries)]
-        } else {
-            setlists = [SavedSetlist(name: "My Set")]
         }
+        // Drop empty placeholder sets left by older versions ("My Set").
+        setlists.removeAll { $0.entries.isEmpty && $0.name == "My Set" }
 
-        let storedActiveId = UserDefaults.standard.string(forKey: Self.activeIdDefaultsKey)
-        activeId = setlists.first(where: { $0.id == storedActiveId })?.id ?? setlists.first?.id
+        // Every launch starts clean: a fresh, unsaved set. Saved sets are
+        // one click away in the setlist menu.
+        startFreshSet()
+        Self.shared = self
+    }
+
+    // MARK: - Drafts
+
+    /// The app's one store, for the quit / window-close prompt.
+    static weak var shared: SetlistStore?
+
+    /// Asks about each unsaved set with tracks: Save (with a name) /
+    /// Don't Save / Cancel. Returns false if the user cancelled.
+    func confirmUnsavedBeforeClosing() -> Bool {
+        for draft in unsavedWithTracks {
+            let alert = NSAlert()
+            alert.messageText = "Save this set before closing?"
+            alert.informativeText = "It has \(draft.entries.count) track\(draft.entries.count == 1 ? "" : "s"). Unsaved sets are cleared when Crossfade closes, so it opens fresh next time."
+            let field = NSTextField(string: suggestedName())
+            field.frame = NSRect(x: 0, y: 0, width: 260, height: 24)
+            field.placeholderString = "Set name"
+            alert.accessoryView = field
+            alert.addButton(withTitle: "Save")
+            alert.addButton(withTitle: "Don't Save")
+            alert.addButton(withTitle: "Cancel")
+            alert.window.initialFirstResponder = field
+            switch alert.runModal() {
+            case .alertFirstButtonReturn:
+                save(draft.id, as: field.stringValue)
+            case .alertSecondButtonReturn:
+                setlists.removeAll { $0.id == draft.id }
+            default:
+                return false
+            }
+        }
+        return true
+    }
+
+    var activeIsUnsaved: Bool { activeSetlist?.unsaved == true }
+
+    /// Unsaved sets that have tracks in them (would be lost on quit).
+    var unsavedWithTracks: [SavedSetlist] { setlists.filter { $0.unsaved && !$0.entries.isEmpty } }
+
+    /// Switch to an empty unsaved set (reusing one if it's already empty).
+    func startFreshSet() {
+        if let empty = setlists.first(where: { $0.unsaved && $0.entries.isEmpty }) {
+            activeId = empty.id
+            return
+        }
+        let draft = SavedSetlist(name: "New Set", isDraft: true)
+        setlists.append(draft)
+        activeId = draft.id
+    }
+
+    /// Save a set (the active one by default) under a name.
+    func save(_ id: String? = nil, as name: String) {
+        guard let id = id ?? activeId, let idx = setlists.firstIndex(where: { $0.id == id }) else { return }
+        let trimmed = name.trimmingCharacters(in: .whitespaces)
+        setlists[idx].name = trimmed.isEmpty ? "Untitled Set" : trimmed
+        setlists[idx].isDraft = nil
+    }
+
+    /// Next free default name for a new set, e.g. "Set – Dec 15".
+    func suggestedName() -> String {
+        let f = DateFormatter(); f.dateFormat = "MMM d"
+        let base = "Set – \(f.string(from: Date()))"
+        var name = base, n = 2
+        while setlists.contains(where: { !$0.unsaved && $0.name == name }) { name = "\(base) (\(n))"; n += 1 }
+        return name
     }
 
     private var activeIndex: Int? {
@@ -146,10 +217,8 @@ final class SetlistStore: ObservableObject {
 
     func deleteSetlist(_ id: String) {
         setlists.removeAll { $0.id == id }
-        if setlists.isEmpty {
-            createSetlist(name: "My Set")
-        } else if activeId == id {
-            activeId = setlists.first?.id
+        if activeId == id || setlists.isEmpty {
+            startFreshSet()
         }
     }
 
@@ -165,6 +234,7 @@ final class SetlistStore: ObservableObject {
         copy.id = UUID().uuidString
         copy.name = "\(source.name) copy"
         copy.createdAt = Date()
+        copy.isDraft = nil
         setlists.append(copy)
         activeId = copy.id
     }

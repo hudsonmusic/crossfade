@@ -21,6 +21,8 @@ struct ContentView: View {
             PreviewBar()
         }
         .background(Color(nsColor: .windowBackgroundColor))
+        .background(WindowCloseGuard())
+        .overlay(alignment: .top) { UpdateBanner() }
         .onAppear { keyboard.install(preview: previewStore) }
         .onReceive(NotificationCenter.default.publisher(for: .importFolderRequested)) { _ in
             presentFolderPicker()
@@ -139,6 +141,44 @@ struct ContentView: View {
             } catch {
                 library.lastError = "Couldn't save playlist: \(error.localizedDescription)"
             }
+        }
+    }
+}
+
+/// Asks about unsaved sets when the window's close button / ⌘W is used,
+/// *before* the window goes away (so Cancel really keeps it open). Wraps
+/// SwiftUI's own window delegate and forwards everything else to it.
+struct WindowCloseGuard: NSViewRepresentable {
+    func makeNSView(context: Context) -> NSView { GuardView() }
+    func updateNSView(_ nsView: NSView, context: Context) {}
+
+    private final class GuardView: NSView {
+        private var proxy: Proxy?
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            guard let window, proxy == nil || window.delegate !== proxy else { return }
+            let proxy = Proxy(original: window.delegate)
+            self.proxy = proxy
+            window.delegate = proxy
+        }
+    }
+
+    private final class Proxy: NSObject, NSWindowDelegate {
+        weak var original: NSWindowDelegate?
+        init(original: NSWindowDelegate?) { self.original = original }
+
+        override func responds(to selector: Selector!) -> Bool {
+            super.responds(to: selector) || (original?.responds(to: selector) ?? false)
+        }
+
+        override func forwardingTarget(for selector: Selector!) -> Any? {
+            original?.responds(to: selector) == true ? original : nil
+        }
+
+        func windowShouldClose(_ sender: NSWindow) -> Bool {
+            let ok = MainActor.assumeIsolated { SetlistStore.shared?.confirmUnsavedBeforeClosing() ?? true }
+            guard ok else { return false }
+            return original?.windowShouldClose?(sender) ?? true
         }
     }
 }

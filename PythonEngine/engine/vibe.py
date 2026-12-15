@@ -66,7 +66,14 @@ def _load_body(path: str):
     import librosa
     import soundfile as sf
 
-    with sf.SoundFile(path) as f:
+    try:
+        f = sf.SoundFile(path)
+    except Exception:
+        # soundfile can't decode AAC/M4A, or a file whose extension lies
+        # about its format (e.g. an M4A named .mp3). Essentia's decoder
+        # sniffs the real format.
+        return _load_body_fallback(path)
+    with f:
         native_sr = f.samplerate
         total = f.frames
         seg = int(_SEGMENT_SECONDS * native_sr)
@@ -79,6 +86,27 @@ def _load_body(path: str):
                 parts.append(f.read(seg, dtype="float32", always_2d=True))
             y = np.concatenate(parts)
     y = y.mean(axis=1)
+    if native_sr != _SAMPLE_RATE:
+        y = librosa.resample(y, orig_sr=native_sr, target_sr=_SAMPLE_RATE, res_type="soxr_mq")
+    return y, _SAMPLE_RATE
+
+
+def _load_body_fallback(path: str):
+    """Same segments as _load_body, decoded with Essentia (ffmpeg)."""
+    import librosa
+    import essentia.standard as es
+
+    audio, native_sr, *_ = es.AudioLoader(filename=path)()
+    native_sr = int(native_sr)
+    y = np.asarray(audio, dtype=np.float32).mean(axis=1)
+    total = len(y)
+    seg = int(_SEGMENT_SECONDS * native_sr)
+    if total > len(_SEGMENT_POSITIONS) * seg * 1.5:
+        parts = []
+        for pos in _SEGMENT_POSITIONS:
+            start = max(0, int(total * pos) - seg // 2)
+            parts.append(y[start:start + seg])
+        y = np.concatenate(parts)
     if native_sr != _SAMPLE_RATE:
         y = librosa.resample(y, orig_sr=native_sr, target_sr=_SAMPLE_RATE, res_type="soxr_mq")
     return y, _SAMPLE_RATE

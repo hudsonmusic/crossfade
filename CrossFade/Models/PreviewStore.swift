@@ -46,9 +46,14 @@ final class PreviewStore: ObservableObject {
         guard let current = selectedTrack,
               let idx = context.firstIndex(where: { $0.id == current.id }) else { return }
         let around = [idx + 1, idx - 1, idx + 2].filter { context.indices.contains($0) }
-        WaveformExtractor.prefetch(around.compactMap {
+        let urls = around.compactMap {
             context[$0].filePath.isEmpty ? nil : URL(fileURLWithPath: context[$0].filePath)
-        })
+        }
+        if PlayerStyle.current == .deck {
+            BandWaveform.prefetch(urls)
+        } else {
+            WaveformExtractor.prefetch(urls)
+        }
     }
 }
 

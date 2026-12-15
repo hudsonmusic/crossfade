@@ -1,7 +1,24 @@
 import SwiftUI
 
+/// Quitting (⌘Q, or closing the window - it's a one-window app) asks
+/// about unsaved sets first.
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        Updater.shared.startAutomaticChecks()
+    }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        MainActor.assumeIsolated {
+            SetlistStore.shared?.confirmUnsavedBeforeClosing() == false ? .terminateCancel : .terminateNow
+        }
+    }
+
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
+}
+
 @main
 struct CrossfadeApp: App {
+    @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
     @StateObject private var library = LibraryStore()
     @StateObject private var setlist = SetlistStore()
     @StateObject private var previewStore = PreviewStore()
@@ -26,7 +43,24 @@ struct CrossfadeApp: App {
         .defaultPosition(.center)
         .windowResizability(.contentMinSize)
         .commands {
+            CommandGroup(after: .appInfo) {
+                Button("Check for Updates…") {
+                    Task { await Updater.shared.check(userInitiated: true) }
+                }
+            }
             CommandGroup(replacing: .newItem) {
+                Button("New Set") {
+                    setlist.startFreshSet()
+                }
+                .keyboardShortcut("n", modifiers: [.command])
+
+                Button("Save Set…") {
+                    NotificationCenter.default.post(name: .saveSetRequested, object: nil)
+                }
+                .keyboardShortcut("s", modifiers: [.command])
+
+                Divider()
+
                 Button("Import Folder…") {
                     NotificationCenter.default.post(name: .importFolderRequested, object: nil)
                 }
@@ -65,4 +99,5 @@ extension Notification.Name {
     static let importRekordboxRequested = Notification.Name("importRekordboxRequested")
     static let exportSetlistRequested = Notification.Name("exportSetlistRequested")
     static let exportRekordboxRequested = Notification.Name("exportRekordboxRequested")
+    static let saveSetRequested = Notification.Name("saveSetRequested")
 }

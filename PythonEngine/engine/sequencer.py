@@ -264,7 +264,8 @@ def sequence(tracks: list[dict], pinned: dict[str, int] | None = None) -> list[s
     return [tid for tid in result if tid is not None]
 
 
-def suggest_openers(tracks: list[dict], limit: int = 5) -> list[dict]:
+def suggest_openers(tracks: list[dict], limit: int = 5, shuffle: bool = False,
+                    exclude: set | None = None) -> list[dict]:
     """Ranks a pool by how good an opener each track would be: low-ish
     energy (matches _target_energy(0)), low percussiveness/density (not
     a peak-time banger), and a bit of brightness is fine (openers are
@@ -287,6 +288,18 @@ def suggest_openers(tracks: list[dict], limit: int = 5) -> list[dict]:
         )
         scored.append((cost, t))
     scored.sort(key=lambda pair: (pair[0], (pair[1].get("bpm") or 999)))
+    if shuffle:
+        # "Show me others": a weighted draw from the best ~25 openers
+        # (better ones more likely), skipping what's on screen now.
+        exclude = exclude or set()
+        pool = [pair for pair in scored[: max(25, limit * 6)] if pair[1]["id"] not in exclude] or scored[:limit]
+        picked = []
+        while pool and len(picked) < limit:
+            weights = [1.0 / (0.05 + cost) for cost, _ in pool]
+            choice = random.choices(range(len(pool)), weights=weights, k=1)[0]
+            picked.append(pool.pop(choice))
+        picked.sort(key=lambda pair: pair[0])
+        return [{"id": t["id"], "score": cost} for cost, t in picked]
     return [{"id": t["id"], "score": cost} for cost, t in scored[:limit]]
 
 

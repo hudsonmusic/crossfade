@@ -55,6 +55,7 @@ Commands:
 from __future__ import annotations
 
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -125,6 +126,7 @@ def handle_analyze(command: dict) -> dict:
                 "genre": known.get("genre"),
                 "source": "analyzedLocally",
                 "durationSeconds": known["duration"],
+                "dateAdded": _file_date(path),
                 "hasSoundProfile": key in store,
             }
             tracks.append(track)
@@ -143,7 +145,7 @@ def handle_analyze(command: dict) -> dict:
         # trustworthy when it's there.
         embedded = metadata.read_embedded_analysis(str(path))
         bpm = embedded["bpm"] if embedded["bpm"] is not None else audio_info["bpm"]
-        key = embedded["key"] if embedded["key"] is not None else audio_info["key"]
+        music_key = embedded["key"] if embedded["key"] is not None else audio_info["key"]
 
         genre_info = genre.detect_genre(str(path))
 
@@ -153,11 +155,12 @@ def handle_analyze(command: dict) -> dict:
             "artist": tags["artist"],
             "filePath": str(path),
             "bpm": bpm,
-            "key": key,
+            "key": music_key,
             "vibe": vibe_info,
             "genre": genre_info["label"] if genre_info else None,
             "source": "analyzedLocally",
             "durationSeconds": audio_info["duration_seconds"],
+            "dateAdded": _file_date(path),
             "hasSoundProfile": key in store,
         }
         tracks.append(track)
@@ -477,6 +480,7 @@ def handle_import_rekordbox(command: dict) -> dict:
             "label": label,
             "year": raw.get("year"),
             "artworkPath": raw.get("artwork_path"),
+            "dateAdded": raw.get("date_added"),
             "filePath": raw["file_path"],
             "bpm": raw["bpm"],
             "key": raw["key"],
@@ -524,10 +528,31 @@ def handle_export_rekordbox_xml(command: dict) -> dict:
     return rekordbox_export.export_xml(setlists, command["output_path"])
 
 
-def handle_sequence(command: dict) -> dict:
+def _file_date(path) -> str | None:
+    """When the file landed on disk (birth time), ISO, for "Recently added"."""
+    from datetime import datetime
+    try:
+        st = os.stat(path)
+        return datetime.fromtimestamp(getattr(st, "st_birthtime", st.st_mtime)).isoformat()[:19]
+    except OSError:
+        return None
+
+
+def _pool(command: dict) -> list[dict]:
+    """The tracks to rank. The app sends them directly ("tracks": id, bpm,
+    key, vibe) - the old per-file cache only knows folder-imported songs,
+    so Rekordbox imports were mostly invisible to openers/suggestions/
+    auto-sequence. Falls back to the cache for older callers."""
+    if command.get("tracks") is not None:
+        return [t for t in command["tracks"] if t.get("id")]
     cache = _load_cache()
-    track_ids = command["track_ids"]
-    tracks = [cache[tid] for tid in track_ids if tid in cache]
+    track_ids = command.get("track_ids")
+    return [cache[tid] for tid in track_ids if tid in cache] if track_ids is not None else list(cache.values())
+
+
+def handle_sequence(command: dict) -> dict:
+    tracks = _pool(command)
+    track_ids = command.get("track_ids") or [t["id"] for t in tracks]
 
     missing = set(track_ids) - {t["id"] for t in tracks}
     if missing:
@@ -539,19 +564,21 @@ def handle_sequence(command: dict) -> dict:
 
 
 def handle_suggest_openers(command: dict) -> dict:
-    cache = _load_cache()
-    track_ids = command.get("track_ids")
-    tracks = [cache[tid] for tid in track_ids if tid in cache] if track_ids is not None else list(cache.values())
     limit = command.get("limit", 5)
-    return {"suggestions": sequencer.suggest_openers(tracks, limit=limit)}
+    return {"suggestions": sequencer.suggest_openers(
+        _pool(command), limit=limit,
+        shuffle=bool(command.get("shuffle")), exclude=set(command.get("exclude_ids") or []))}
 
 
 def handle_suggest_next(command: dict) -> dict:
-    cache = _load_cache()
-    track_ids = command.get("track_ids")
-    tracks = [cache[tid] for tid in track_ids if tid in cache] if track_ids is not None else list(cache.values())
+    tracks = _pool(command)
     current_id = command.get("current_track_id")
-    current = cache.get(current_id) if current_id else None
+    current = command.get("current")
+    if current is None and current_id:
+        current = next((t for t in tracks if t["id"] == current_id), None) or _load_cache().get(current_id)
+    if command.get("tracks") is not None and command.get("track_ids") is not None:
+        allowed = set(command["track_ids"])
+        tracks = [t for t in tracks if t["id"] in allowed]
     limit = command.get("limit", 5)
     return {"suggestions": sequencer.suggest_next(tracks, current, limit=limit)}
 

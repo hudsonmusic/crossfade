@@ -476,6 +476,7 @@ final class LibraryStore: ObservableObject {
             let response: SequenceResponse = try await EngineBridge.run(command: [
                 "action": "sequence",
                 "track_ids": trackIds,
+                "tracks": enginePool(trackIds),
                 "pinned": pinned
             ])
             return response.orderedTrackIds
@@ -488,10 +489,14 @@ final class LibraryStore: ObservableObject {
     /// Ranks a pool of track ids by how good an opener each would make
     /// (low energy, low percussiveness/density). Pass nil to consider the
     /// whole library.
-    func suggestOpeners(trackIds: [String]? = nil, limit: Int = 5) async -> [Suggestion] {
+    func suggestOpeners(trackIds: [String]? = nil, limit: Int = 5,
+                        shuffle: Bool = false, excluding: [String] = []) async -> [Suggestion] {
         do {
-            var command: [String: Any] = ["action": "suggest_openers", "limit": limit]
-            if let trackIds { command["track_ids"] = trackIds }
+            let command: [String: Any] = [
+                "action": "suggest_openers", "limit": limit,
+                "tracks": enginePool(trackIds),
+                "shuffle": shuffle, "exclude_ids": excluding,
+            ]
             let response: SuggestResponse = try await EngineBridge.run(command: command)
             return response.suggestions
         } catch {
@@ -506,13 +511,39 @@ final class LibraryStore: ObservableObject {
     func suggestNext(after currentTrackId: String?, candidates: [String], limit: Int = 5) async -> [Suggestion] {
         guard !candidates.isEmpty else { return [] }
         do {
-            var command: [String: Any] = ["action": "suggest_next", "track_ids": candidates, "limit": limit]
+            var command: [String: Any] = [
+                "action": "suggest_next", "track_ids": candidates, "limit": limit,
+                "tracks": enginePool(candidates + [currentTrackId].compactMap { $0 }),
+            ]
             if let currentTrackId { command["current_track_id"] = currentTrackId }
             let response: SuggestResponse = try await EngineBridge.run(command: command)
             return response.suggestions
         } catch {
             report(error)
             return []
+        }
+    }
+
+    /// What the engine's sequencer needs per track (id, bpm, key, vibe),
+    /// straight from the library - so every song counts, not only ones
+    /// the engine happened to analyze itself.
+    private func enginePool(_ ids: [String]?) -> [[String: Any]] {
+        let pool: [Track]
+        if let ids {
+            let wanted = Set(ids)
+            pool = tracks.filter { wanted.contains($0.id) }
+        } else {
+            pool = tracks
+        }
+        return pool.map { track in
+            var item: [String: Any] = ["id": track.id]
+            if let bpm = track.bpm { item["bpm"] = bpm }
+            if let key = track.key { item["key"] = ["number": key.number, "is_major": key.isMajor] }
+            if let vibe = track.vibe {
+                item["vibe"] = ["energy": vibe.energy, "percussiveness": vibe.percussiveness,
+                                "density": vibe.density, "brightness": vibe.brightness]
+            }
+            return item
         }
     }
 
@@ -523,15 +554,22 @@ final class LibraryStore: ObservableObject {
         // which is exactly the kind of per-item overhead that made
         // Rekordbox imports painfully slow before.
         var updated = tracks
+        // id -> position, so a 3,000-song re-import is one pass, not
+        // 3,000 linear searches.
+        var position = Dictionary(updated.enumerated().map { ($1.id, $0) }, uniquingKeysWith: { a, _ in a })
+        let now = Date()
         for var track in newTracks {
-            if let idx = updated.firstIndex(where: { $0.id == track.id }) {
+            if let idx = position[track.id] {
                 // Re-importing from Rekordbox brings no vibe; keep the one
                 // already analyzed rather than wiping it.
                 if track.vibe == nil { track.vibe = updated[idx].vibe }
                 if track.hasSoundProfile == nil { track.hasSoundProfile = updated[idx].hasSoundProfile }
                 if track.musicBrainz == nil { track.musicBrainz = updated[idx].musicBrainz }
+                track.addedAt = updated[idx].addedAt ?? track.addedAt
                 updated[idx] = track
             } else {
+                if track.addedAt == nil { track.addedAt = now }
+                position[track.id] = updated.count
                 updated.append(track)
             }
         }
