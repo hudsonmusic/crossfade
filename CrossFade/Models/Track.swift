@@ -58,6 +58,24 @@ struct Track: Codable, Identifiable, Hashable {
     var genre: String?
     var source: TrackSource
     var durationSeconds: Double?
+    /// Rekordbox's phrase analysis ("high" / "mid" / "low" structure
+    /// mood) and the phrases themselves - from Rekordbox imports only.
+    /// See Phrases.swift and PythonEngine/engine/phrases.py.
+    var phraseMood: String?
+    var phrases: [Phrase]?
+    /// True once the engine has stored this track's Discogs-EffNet sound
+    /// fingerprint (used by "Sounds Like"; the vector itself lives engine-side).
+    var hasSoundProfile: Bool?
+    /// Release metadata from MusicBrainz, once looked up (matched or not).
+    var musicBrainz: MusicBrainzInfo?
+    /// The name as it came in (usually the filename) when Crossfade tidied
+    /// it into title/artist; nil if unchanged.
+    var originalTitle: String?
+    var album: String?
+    var label: String?
+    var year: Int?
+    /// Cover art Rekordbox stored (e.g. on the USB) - shown from there.
+    var artworkPath: String?
 
     enum TrackSource: String, Codable {
         case rekordbox

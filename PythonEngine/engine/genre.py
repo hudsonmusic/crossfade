@@ -16,11 +16,23 @@ detection is skipped for that track rather than blocking the import.
 from __future__ import annotations
 
 import json
+import os
 import sys
 import urllib.request
 from pathlib import Path
 
-_MODELS_DIR = Path(__file__).resolve().parent.parent / "models"
+
+def _models_dir() -> Path:
+    """Dev: PythonEngine/models. Bundled app (PyInstaller onefile): the
+    code runs from a temp folder that's deleted after every run, so models
+    there would be re-downloaded each time - keep them in Application
+    Support instead."""
+    if getattr(sys, "frozen", False):
+        return Path.home() / "Library" / "Application Support" / "Crossfade" / "models"
+    return Path(__file__).resolve().parent.parent / "models"
+
+
+_MODELS_DIR = _models_dir()
 _EMBEDDING_MODEL = _MODELS_DIR / "discogs-effnet-bs64-1.pb"
 _GENRE_MODEL = _MODELS_DIR / "genre_discogs400-discogs-effnet-1.pb"
 _GENRE_LABELS = _MODELS_DIR / "genre_discogs400-discogs-effnet-1.json"
@@ -34,19 +46,49 @@ _DOWNLOADS = {
 
 _labels_cache: list[str] | None = None
 
+# Public aliases for similarity.py, which uses the same embedding model.
+EMBEDDING_MODEL = _EMBEDDING_MODEL
+
+
+def _download(dest: Path) -> None:
+    """Atomic download: a half-written or concurrently written model file
+    must never be visible under the real name (TensorFlow would fail to
+    parse it on every later run)."""
+    _MODELS_DIR.mkdir(parents=True, exist_ok=True)
+    tmp = dest.with_name(f".{dest.name}.{os.getpid()}.part")
+    try:
+        urllib.request.urlretrieve(_DOWNLOADS[dest], tmp)
+        os.replace(tmp, dest)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def ensure_embedding_model() -> bool:
+    """Makes sure just the EffNet embedding model is on disk (one-time
+    download, like the genre models). Returns False if unavailable.
+    Call it once in the parent before starting worker processes."""
+    if _EMBEDDING_MODEL.exists():
+        return True
+    try:
+        print(f"downloading embedding model: {_EMBEDDING_MODEL.name} (one-time, ~18 MB)", file=sys.stderr)
+        _download(_EMBEDDING_MODEL)
+        return True
+    except Exception as exc:  # noqa: BLE001
+        print(f"warning: couldn't download {_EMBEDDING_MODEL.name}: {exc}", file=sys.stderr)
+        return False
+
 
 def _ensure_models() -> bool:
     """Downloads any missing model files. Returns False (and prints a
     warning) if that isn't possible - caller should treat genre
     detection as unavailable for this run rather than crashing the batch.
     """
-    _MODELS_DIR.mkdir(parents=True, exist_ok=True)
-    for dest, url in _DOWNLOADS.items():
+    for dest in _DOWNLOADS:
         if dest.exists():
             continue
         try:
             print(f"downloading genre model: {dest.name} (one-time, ~tens of MB)", file=sys.stderr)
-            urllib.request.urlretrieve(url, dest)
+            _download(dest)
         except Exception as exc:  # noqa: BLE001
             print(f"warning: couldn't download {dest.name}, genre detection disabled this run: {exc}", file=sys.stderr)
             return False

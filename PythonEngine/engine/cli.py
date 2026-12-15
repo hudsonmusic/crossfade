@@ -31,7 +31,8 @@ Commands:
       -> {"analyzed": int, "failed": int}
       Vibe only (BPM/key already known, e.g. Rekordbox imports), in
       parallel. Per-track results stream on stderr as they finish:
-      'VIBE {"id", "vibe"}' / 'VIBE_FAILED {"id", "reason"}'. Also
+      'VIBE {"id", "vibe"}' / 'VIBE_FAILED {"id", "reason"}' /
+      'EMBEDDED {"id"}' (sound fingerprint stored, see similarity.py). Also
       updates the track cache used for sequencing.
 
   {"action": "import_rekordbox", "database_path": "<path>" (optional)}
@@ -57,7 +58,7 @@ import json
 import sys
 from pathlib import Path
 
-from . import analysis, genre, metadata, rekordbox_export, rekordbox_import, sequencer, vibe
+from . import analysis, genre, index, metadata, musicbrainz, names, rekordbox_export, rekordbox_import, sequencer, similarity, vibe
 
 AUDIO_EXTENSIONS = {".mp3", ".wav", ".aiff", ".aif", ".flac", ".m4a"}
 _TRACK_CACHE_PATH = Path.home() / "Library" / "Application Support" / "Crossfade" / "track_cache.json"
@@ -98,18 +99,43 @@ def handle_analyze(command: dict) -> dict:
     _emit_progress(0, total, "scanning folder")
 
     cache = _load_cache()
+    idx = index.AnalysisIndex()
+    store = similarity.EmbeddingStore()
     tracks = []
     for i, path in enumerate(files):
         _emit_progress(i, total, path.name)
         track_id = _track_id_for_path(path)
+        key = idx.key_for(str(path))
+        known = idx.get(key)
+        tags = metadata.read_tags(str(path))
+        if command.get("clean_names", True):
+            tidy = names.clean(tags["title"], tags["artist"])
+            tags = {"title": tidy["title"], "artist": tidy["artist"]}
+        if known.get("vibe") and known.get("duration") and "detectedBpm" in known:
+            # Analyzed before (any path, any import): no audio decoding.
+            embedded = metadata.read_embedded_analysis(str(path))
+            track = {
+                "id": track_id,
+                "title": tags["title"],
+                "artist": tags["artist"],
+                "filePath": str(path),
+                "bpm": embedded["bpm"] if embedded["bpm"] is not None else known["detectedBpm"],
+                "key": embedded["key"] if embedded["key"] is not None else known.get("detectedKey"),
+                "vibe": known["vibe"],
+                "genre": known.get("genre"),
+                "source": "analyzedLocally",
+                "durationSeconds": known["duration"],
+                "hasSoundProfile": key in store,
+            }
+            tracks.append(track)
+            cache[track_id] = track
+            continue
         try:
             audio_info = analysis.analyze_file(str(path))
             vibe_info = vibe.extract_vibe(str(path))
         except Exception as exc:  # noqa: BLE001 - one bad file shouldn't kill the batch
             print(f"warning: failed to analyze {path}: {exc}", file=sys.stderr)
             continue
-
-        tags = metadata.read_tags(str(path))
 
         # Prefer BPM/key already written by a professional analysis tool
         # (Mixed In Key, Rekordbox, Serato, Traktor all tag these) over
@@ -132,12 +158,24 @@ def handle_analyze(command: dict) -> dict:
             "genre": genre_info["label"] if genre_info else None,
             "source": "analyzedLocally",
             "durationSeconds": audio_info["duration_seconds"],
+            "hasSoundProfile": key in store,
         }
         tracks.append(track)
         cache[track_id] = track
+        idx.update(
+            key,
+            vibe=vibe_info,
+            genre=track["genre"],
+            detectedBpm=audio_info["bpm"],
+            detectedKey=audio_info["key"],
+            duration=audio_info["duration_seconds"],
+        )
+        if i % 50 == 0:
+            idx.save()
 
     _emit_progress(total, total, "done")
     _save_cache(cache)
+    idx.save()
     return {"tracks": tracks}
 
 
@@ -171,16 +209,22 @@ def handle_analyze_vibe(command: dict) -> dict:
     total = len(requested)
     analyzed = failed = 0
     unsaved: dict = {}
+    unsaved_embeddings: dict = {}
+    store = similarity.EmbeddingStore()
+    idx = index.AnalysisIndex()
 
     def save_to_cache() -> None:
-        if not unsaved:
-            return
-        cache = _load_cache()
-        for track_id, v in unsaved.items():
-            if track_id in cache:
-                cache[track_id]["vibe"] = v
-        _save_cache(cache)
-        unsaved.clear()
+        # Results go into the analysis index (by file identity), so this
+        # song is never analyzed again - whatever library it shows up in.
+        if unsaved:
+            for key, v in unsaved.items():
+                idx.update(key, vibe=v)
+            unsaved.clear()
+        idx.save()
+        if unsaved_embeddings:
+            store.put_many(unsaved_embeddings)
+            store.save()
+            unsaved_embeddings.clear()
 
     def on_terminate(signum, frame):  # noqa: ARG001
         for child in multiprocessing.active_children():
@@ -190,41 +234,196 @@ def handle_analyze_vibe(command: dict) -> dict:
 
     signal.signal(signal.SIGTERM, on_terminate)
 
-    present, ids_by_path = [], {}
+    # Two phases, so the fast part finishes first: vibe for every track
+    # (~0.1 s/track across workers), then EffNet sound fingerprints
+    # (~0.25 s/track - the model's fixed 64-patch batch makes that a
+    # floor). Each track says which it still needs.
+    vibe_paths, embed_paths, ids_by_path, key_by_path = [], [], {}, {}
     for t in requested:
         path = t["filePath"]
-        if os.path.exists(path):
-            if path not in ids_by_path:
-                present.append(path)
-            ids_by_path.setdefault(path, []).append(t["id"])
-        else:
+        key = key_by_path.get(path) or idx.key_for(path)
+        if key is None:
             failed += 1
             _emit_line("VIBE_FAILED", {"id": t["id"], "reason": "file not found"})
+            continue
+        key_by_path[path] = key
+        first = path not in ids_by_path
+        ids_by_path.setdefault(path, []).append(t["id"])
+        known = idx.get(key)
+        # Already in the index: answer from it, no audio decoding.
+        if t.get("needsVibe", True) and known.get("vibe"):
+            analyzed += 1
+            _emit_line("VIBE", {"id": t["id"], "vibe": known["vibe"]})
+        elif first and t.get("needsVibe", True):
+            vibe_paths.append(path)
+        if t.get("needsEmbedding", True) and key in store:
+            _emit_line("EMBEDDED", {"id": t["id"]})
+        elif first and t.get("needsEmbedding", True):
+            embed_paths.append(path)
 
+    total = failed + len(vibe_paths) + len(embed_paths)
     done = failed
     _emit_progress(done, total, "analyzing vibe")
-    if present:
-        workers = max(1, min(len(present), (os.cpu_count() or 2) - 1, 8))
+    if vibe_paths or embed_paths:
+        default_workers = min((os.cpu_count() or 2) - 1, 8)
+        workers = max(1, min(len(vibe_paths) + len(embed_paths), int(command.get("workers") or default_workers)))
+        # Parallelism comes from the worker processes, so each worker's
+        # TensorFlow stays single-threaded (8 workers x all-core TF thread
+        # pools thrash: measured 45 s -> 35 s per 96 tracks with this).
+        # Spawned workers inherit these before importing TensorFlow.
+        for var in ("TF_NUM_INTRAOP_THREADS", "TF_NUM_INTEROP_THREADS", "OMP_NUM_THREADS"):
+            os.environ[var] = "1"
+        os.environ.setdefault("TF_CPP_MIN_LOG_LEVEL", "3")  # TensorFlow log spam
+        if embed_paths and not genre.ensure_embedding_model():
+            embed_paths = []  # offline on first run: vibe only, fingerprints next time
+            total = failed + len(vibe_paths)
         ctx = multiprocessing.get_context("spawn")
         with ProcessPoolExecutor(max_workers=workers, mp_context=ctx) as pool:
-            futures = [pool.submit(vibe.extract_vibe_safe, p) for p in present]
+            # Phase 1: vibe
+            futures = [pool.submit(vibe.analyze_track_safe, p, False) for p in vibe_paths]
             for future in as_completed(futures):
-                path, result, error = future.result()
+                path, result, _, error = future.result()
+                if result is not None:
+                    unsaved[key_by_path[path]] = result
                 for track_id in ids_by_path[path]:
                     if result is not None:
                         analyzed += 1
-                        unsaved[track_id] = result
                         _emit_line("VIBE", {"id": track_id, "vibe": result})
                     else:
                         failed += 1
                         _emit_line("VIBE_FAILED", {"id": track_id, "reason": error or "analysis failed"})
-                done += len(ids_by_path[path])
-                _emit_progress(done, total, Path(path).name)
+                done += 1
+                _emit_progress(done, total, "vibe - " + Path(path).name)
                 if len(unsaved) >= 200:
+                    save_to_cache()
+            save_to_cache()
+
+            # Phase 2: sound fingerprints (for "Sounds Like")
+            futures = [pool.submit(vibe.analyze_track_safe, p, True, False) for p in embed_paths]
+            for future in as_completed(futures):
+                path, _, embedding, _ = future.result()
+                if embedding is not None:
+                    unsaved_embeddings[key_by_path[path]] = embedding
+                for track_id in ids_by_path[path]:
+                    if embedding is not None:
+                        _emit_line("EMBEDDED", {"id": track_id})
+                done += 1
+                _emit_progress(done, total, "sound profile - " + Path(path).name)
+                if len(unsaved_embeddings) >= 100:
                     save_to_cache()
 
     save_to_cache()
     return {"analyzed": analyzed, "failed": failed}
+
+
+def handle_similar(command: dict) -> dict:
+    """{"track_id", "file_path", "candidates": [{"id", "filePath"}], "limit"} ->
+    {"available": bool, "results": [{"id", "score", "reasons"}, ...]} -
+    tracks that sound most like this one: Discogs-EffNet cosine
+    similarity, nudged up a little for the same label / shared genres
+    when MusicBrainz knows both tracks. Profiles are looked up by file
+    identity (index.py), so the app passes paths along with ids."""
+    store = similarity.EmbeddingStore()
+    idx = index.AnalysisIndex()
+    track_id = command["track_id"]
+    my_key = idx.key_for(command.get("file_path") or "")
+    if my_key is None or my_key not in store:
+        return {"available": False, "results": []}
+    ids_by_key: dict = {}
+    for c in command.get("candidates", []):
+        k = idx.key_for(c.get("filePath") or "")
+        if k and k != my_key:
+            ids_by_key.setdefault(k, c["id"])
+    idx.save()
+    limit = int(command.get("limit", 10))
+    # Over-fetch, then re-rank with the MusicBrainz boost.
+    pairs = [(ids_by_key[k], score) for k, score in store.similar(my_key, list(ids_by_key), limit * 3)]
+    mb = musicbrainz.load_cache()
+    me = mb.get(track_id) or {}
+    results = []
+    for other_id, score in pairs:
+        other = mb.get(other_id) or {}
+        reasons = []
+        if me.get("label") and me.get("label") == other.get("label"):
+            score += 0.02
+            reasons.append(f"Same label: {me['label']}")
+        shared = [g for g in me.get("genres") or [] if g in (other.get("genres") or [])]
+        if shared:
+            score += 0.01
+            reasons.append("Both " + ", ".join(shared[:2]))
+        results.append({"id": other_id, "score": round(score, 4), "reasons": reasons})
+    results.sort(key=lambda r: -r["score"])
+    return {"available": True, "results": results[:limit]}
+
+
+def handle_musicbrainz(command: dict) -> dict:
+    """{"tracks": [{"id", "title", "artist"}, ...], "refresh": bool} ->
+    {"matched": int, "checked": int}. Looks up each track not already in
+    the cache (rate limited, ~1-3 s per track), streaming results as
+    'MB {"id", "info"}' lines. Cached results are streamed immediately."""
+    import os
+    import signal
+
+    cache = musicbrainz.load_cache()
+    tracks = command.get("tracks", [])
+    refresh = bool(command.get("refresh"))
+    matched = checked = 0
+
+    def on_terminate(signum, frame):  # noqa: ARG001
+        musicbrainz.save_cache(cache)
+        os._exit(128 + signum)
+
+    signal.signal(signal.SIGTERM, on_terminate)
+    total = len(tracks)
+    for i, t in enumerate(tracks):
+        info = None if refresh else cache.get(t["id"])
+        if info is None:
+            info = musicbrainz.lookup(t.get("title") or "", t.get("artist") or "")
+            if info is None:  # unreachable/busy - leave uncached, try another time
+                _emit_progress(i + 1, total, "MusicBrainz busy - " + (t.get("title") or ""))
+                continue
+            cache[t["id"]] = info
+            checked += 1
+            if checked % 10 == 0:
+                musicbrainz.save_cache(cache)
+        matched += bool(info.get("matched"))
+        _emit_line("MB", {"id": t["id"], "info": info})
+        _emit_progress(i + 1, total, t.get("title") or "")
+    musicbrainz.save_cache(cache)
+    return {"matched": matched, "checked": checked}
+
+
+def _read_missing_tags(raw_tracks: list, keys: dict, idx) -> None:
+    """For tracks Rekordbox has no artist for (it fell back to the
+    filename), read the file's own tags - in parallel, and only once per
+    file ever (remembered in the analysis index)."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    todo = []
+    for raw in raw_tracks:
+        key = keys.get(raw.get("file_path"))
+        if key and names.needs_help(raw["title"], raw["artist"]) and "tags" not in idx.get(key):
+            todo.append((key, raw["file_path"]))
+    if not todo:
+        return
+    _emit_progress(0, len(todo), "reading song tags")
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        for n, (key, tags) in enumerate(pool.map(lambda kp: (kp[0], metadata.read_real_tags(kp[1])), todo), 1):
+            idx.files.setdefault(key, {})["tags"] = tags
+            idx._dirty = True
+            if n % 50 == 0:
+                _emit_progress(n, len(todo), "reading song tags")
+
+
+def _better_name(raw: dict, known: dict) -> tuple:
+    """(title, artist, label): Rekordbox's name, or the file's own tags
+    when Rekordbox only had the filename, tidied up (see names.py)."""
+    title, artist = raw["title"], raw["artist"]
+    tags = known.get("tags") or {}
+    if names.needs_help(title, artist) and tags.get("artist") and not names.is_unknown(tags["artist"]):
+        title, artist = tags.get("title") or title, tags["artist"]
+    cleaned = names.clean(title, artist)
+    return cleaned["title"], cleaned["artist"], raw.get("label") or cleaned["label"]
 
 
 def handle_import_rekordbox(command: dict) -> dict:
@@ -248,24 +447,55 @@ def handle_import_rekordbox(command: dict) -> dict:
     total = len(raw_tracks)
 
     cache = _load_cache()
+    idx = index.AnalysisIndex()
+    store = similarity.EmbeddingStore()
     tracks = []
-    for raw in raw_tracks:
+    _emit_progress(0, total, "matching against analyzed songs")
+    keys = idx.keys_for([r["file_path"] for r in raw_tracks if r.get("file_path")])
+    clean_names = command.get("clean_names", True)
+    if clean_names:
+        _read_missing_tags(raw_tracks, keys, idx)
+    for i, raw in enumerate(raw_tracks, 1):
+        # Songs analyzed before (any USB, any import) come back with their
+        # vibe + sound profile, so nothing is re-analyzed.
+        key = keys.get(raw["file_path"]) if raw.get("file_path") else None
+        known = idx.get(key)
+        vibe_info = known.get("vibe")
+        old = cache.get(raw["id"]) or {}
+        if vibe_info is None and old.get("vibe") and old.get("filePath") == raw["file_path"]:
+            vibe_info = old["vibe"]  # from before the index existed
+            idx.update(key, vibe=vibe_info)
+        title, artist, label = raw["title"], raw["artist"], raw.get("label")
+        if clean_names:
+            title, artist, label = _better_name(raw, idx.get(key))
         track = {
             "id": raw["id"],
-            "title": raw["title"],
-            "artist": raw["artist"],
+            "title": title,
+            "artist": artist,
+            "originalTitle": raw["title"] if title != raw["title"] or artist != raw["artist"] else None,
+            "album": raw.get("album"),
+            "label": label,
+            "year": raw.get("year"),
+            "artworkPath": raw.get("artwork_path"),
             "filePath": raw["file_path"],
             "bpm": raw["bpm"],
             "key": raw["key"],
-            "vibe": None,
+            "vibe": vibe_info,
+            "genre": known.get("genre"),
             "source": "rekordbox",
             "durationSeconds": raw["duration_seconds"],
+            "phraseMood": raw.get("phraseMood"),
+            "phrases": raw.get("phrases"),
+            "hasSoundProfile": bool(key and key in store),
         }
         tracks.append(track)
         cache[track["id"]] = track
+        if i % 100 == 0:
+            _emit_progress(i, total, "matching against analyzed songs")
 
     _emit_progress(total, total, "done")
     _save_cache(cache)
+    idx.save()
     return {"tracks": tracks}
 
 
@@ -329,6 +559,8 @@ def handle_suggest_next(command: dict) -> dict:
 _HANDLERS = {
     "analyze": handle_analyze,
     "analyze_vibe": handle_analyze_vibe,
+    "similar": handle_similar,
+    "musicbrainz": handle_musicbrainz,
     "import_rekordbox": handle_import_rekordbox,
     "list_rekordbox_playlists": handle_list_rekordbox_playlists,
     "export_rekordbox_xml": handle_export_rekordbox_xml,

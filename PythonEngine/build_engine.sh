@@ -18,7 +18,10 @@ source .venv/bin/activate
 pip install --quiet pyinstaller
 
 echo "Building standalone engine binary with PyInstaller…"
-pyinstaller --onefile --clean --noconfirm \
+# --onedir, not --onefile: a one-file build unpacks ~180 MB into a temp
+# folder on EVERY engine call (~3.6 s each). The folder is shipped as
+# "crossfade-engine.bundle" so Xcode copies it whole instead of flattening.
+pyinstaller --onedir --clean --noconfirm \
     --name crossfade-engine \
     --distpath dist \
     --workpath build \
@@ -27,8 +30,9 @@ pyinstaller --onefile --clean --noconfirm \
 
 DEST="../CrossFade/PythonEngine"
 mkdir -p "$DEST"
-cp dist/crossfade-engine "$DEST/crossfade-engine"
-chmod +x "$DEST/crossfade-engine"
+rm -rf "$DEST/crossfade-engine" "$DEST/crossfade-engine.bundle"
+cp -R dist/crossfade-engine "$DEST/crossfade-engine.bundle"
+chmod +x "$DEST/crossfade-engine.bundle/crossfade-engine"
 
-echo "Done. Bundled binary at CrossFade/PythonEngine/crossfade-engine"
+echo "Done. Bundled engine at CrossFade/PythonEngine/crossfade-engine.bundle"
 echo "Rebuild the app in Xcode to pick it up."

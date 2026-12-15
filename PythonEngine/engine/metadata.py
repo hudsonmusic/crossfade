@@ -33,6 +33,20 @@ def read_tags(path: str) -> dict:
     return {"title": title, "artist": artist}
 
 
+def read_real_tags(path: str) -> dict:
+    """{"title", "artist", "album"} from the file's own tags only - no
+    filename guessing. Missing fields are left out; {} if no tags."""
+    tags = _load_tags(path)
+    if tags is None:
+        return {}
+    out = {}
+    for field in ("title", "artist", "album"):
+        value = _first_tag(tags, field)
+        if value:
+            out[field] = value
+    return out
+
+
 def read_embedded_analysis(path: str) -> dict:
     """Returns {"bpm": float | None, "key": dict | None} for whatever a
     prior professional analysis already wrote into the file's tags.

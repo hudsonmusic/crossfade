@@ -20,8 +20,8 @@ final class AudioPlayerService: ObservableObject {
     /// visualizer in PreviewBar; stays at its last values when paused.
     @Published var levels: [Float] = Array(repeating: 0, count: AudioPlayerService.bandCount)
 
-    static let bandCount = 28
-    private static let fftLog2n: vDSP_Length = 11 // 2048-sample analysis window
+    nonisolated static let bandCount = 28
+    nonisolated private static let fftLog2n: vDSP_Length = 11 // 2048-sample analysis window
 
     private let engine = AVAudioEngine()
     private let playerNode = AVAudioPlayerNode()
@@ -118,7 +118,7 @@ final class AudioPlayerService: ObservableObject {
         let remaining = AVAudioFrameCount(max(0, totalFrames - frame))
         guard remaining > 0 else { return }
         playerNode.scheduleSegment(file, startingFrame: frame, frameCount: remaining, at: nil) { [weak self] in
-            Task { @MainActor in self?.handleSegmentFinished() }
+            Task { @MainActor [weak self] in self?.handleSegmentFinished() }
         }
     }
 
@@ -144,7 +144,7 @@ final class AudioPlayerService: ObservableObject {
     private func startTimer() {
         stopTimer()
         timer = Timer.scheduledTimer(withTimeInterval: 1.0 / 30.0, repeats: true) { [weak self] _ in
-            Task { @MainActor in self?.tick() }
+            Task { @MainActor [weak self] in self?.tick() }
         }
     }
 

@@ -27,7 +27,7 @@ struct VisualizerView: View {
         let fraction = Double(index) / Double(max(levels.count - 1, 1))
         // Low end warmer/dimmer, high end brighter accent - gives the
         // bars a bit of visual life beyond a flat single color.
-        let color = Color.accentColor.opacity(0.55 + fraction * 0.45)
+        let color = Theme.accent.opacity(0.55 + fraction * 0.45)
         return LinearGradient(colors: [color, color.opacity(0.6)], startPoint: .bottom, endPoint: .top)
     }
 }

@@ -5,14 +5,22 @@ struct CrossfadeApp: App {
     @StateObject private var library = LibraryStore()
     @StateObject private var setlist = SetlistStore()
     @StateObject private var previewStore = PreviewStore()
+    @AppStorage(Prefs.accent) private var accent: AccentChoice = .violet
 
     var body: some Scene {
         WindowGroup {
             ContentView()
+                // Rebuilds the views when the accent changes (Theme.accent
+                // is read directly by many views).
+                .id(accent)
                 .environmentObject(library)
                 .environmentObject(setlist)
                 .environmentObject(previewStore)
                 .frame(minWidth: 1100, minHeight: 700)
+                // Booth-friendly: DJ software is dark, and the key/energy
+                // colors are tuned for a dark background.
+                .preferredColorScheme(.dark)
+                .tint(Theme.accent)
         }
         .defaultSize(width: 1440, height: 900)
         .defaultPosition(.center)
@@ -41,6 +49,13 @@ struct CrossfadeApp: App {
                 }
                 .keyboardShortcut("e", modifiers: [.command, .shift])
             }
+        }
+
+        Settings {
+            SettingsView()
+                .environmentObject(library)
+                .tint(Theme.accent)
+                .id(accent)
         }
     }
 }

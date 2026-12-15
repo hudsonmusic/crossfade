@@ -77,7 +77,7 @@ struct RekordboxImportView: View {
                     }
                 }
             }
-            .frame(minHeight: 220)
+            .frame(minHeight: 380)
 
             HStack {
                 Spacer()
@@ -92,7 +92,7 @@ struct RekordboxImportView: View {
             }
         }
         .padding(20)
-        .frame(width: 420)
+        .frame(width: 480)
         .task { await load() }
     }
 

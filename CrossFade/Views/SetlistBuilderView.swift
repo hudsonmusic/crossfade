@@ -11,6 +11,8 @@ struct SetlistBuilderView: View {
     @State private var showingStats = false
     @State private var renamingId: String?
     @State private var renameText = ""
+    @AppStorage(Prefs.showMixPlans) private var showMixPlans = true
+    @AppStorage(Prefs.minBlendBars) private var minBlendBars = 4
 
     private var suggestedNextTracks: [Track] {
         nextSuggestions.compactMap { suggestion in library.tracks.first { $0.id == suggestion.id } }
@@ -19,21 +21,41 @@ struct SetlistBuilderView: View {
     var body: some View {
         VStack(spacing: 0) {
             if setlist.entries.isEmpty {
-                ContentUnavailableView(
-                    "No tracks yet",
-                    systemImage: "music.note.list",
-                    description: Text("Double-click or drag tracks in from the Library, or auto-sequence your whole pool.")
-                )
+                ContentUnavailableView {
+                    Label("\(setlist.activeName) is empty", systemImage: "music.note.list")
+                } description: {
+                    Text("Double-click or drag tracks in from the Library. Crossfade scores every transition and lines mixes up on phrases.")
+                }
             } else {
+                SetOverviewView(tracks: setlist.entries.map { library.latest($0.track) })
+                    .padding(.horizontal, 12)
+                    .padding(.top, 10)
+                    .padding(.bottom, 4)
+                ScrollViewReader { proxy in
                 List {
                     ForEach(Array(setlist.entries.enumerated()), id: \.element.id) { index, entry in
                         SetlistRow(
                             index: index + 1,
                             entry: entry,
-                            transitionFromPrevious: index > 0 ? setlist.transitions[index - 1] : nil
+                            isSelected: previewStore.selectedTrack?.id == entry.track.id,
+                            isPlaying: previewStore.isPlaying && previewStore.selectedTrack?.id == entry.track.id,
+                            energy: library.latest(entry.track).vibe?.energy,
+                            transitionFromPrevious: index > 0
+                                ? library.latest(setlist.entries[index - 1].track).transition(to: library.latest(entry.track))
+                                : nil,
+                            isFirst: index == 0,
+                            mixPlan: index > 0 && showMixPlans
+                                ? MixPlan.plan(
+                                    from: library.latest(setlist.entries[index - 1].track),
+                                    to: library.latest(entry.track),
+                                    minBlendBars: minBlendBars
+                                )
+                                : nil
                         )
                         .contentShape(Rectangle())
-                        .onTapGesture { previewStore.selectedTrack = entry.track }
+                        .onTapGesture {
+                            previewStore.select(library.latest(entry.track), in: setlist.entries.map { library.latest($0.track) })
+                        }
                         .contextMenu {
                             Button(entry.pinned ? "Unpin" : "Pin to this position") {
                                 setlist.togglePin(entry.track)
@@ -43,20 +65,26 @@ struct SetlistBuilderView: View {
                             }
                         }
                         .listRowSeparator(.hidden)
-                        .listRowInsets(EdgeInsets(top: 3, leading: 10, bottom: 3, trailing: 10))
+                        .listRowInsets(EdgeInsets(top: 0, leading: 10, bottom: 0, trailing: 10))
                     }
                     .onMove { setlist.move(fromOffsets: $0, toOffset: $1) }
                     .onDelete { offsets in
                         for offset in offsets { setlist.remove(setlist.entries[offset].track) }
                     }
                 }
+                .listStyle(.plain)
                 .scrollContentBackground(.hidden)
+                .onChange(of: previewStore.selectedTrack?.id) { _, id in
+                    guard let entry = setlist.entries.first(where: { $0.track.id == id }) else { return }
+                    DispatchQueue.main.async { proxy.scrollTo(entry.id) }
+                }
+                }
 
                 if !suggestedNextTracks.isEmpty || isLoadingSuggestions {
                     SuggestNextView(
                         tracks: suggestedNextTracks,
                         isLoading: isLoadingSuggestions,
-                        onSelect: { previewStore.selectedTrack = $0 },
+                        onSelect: { previewStore.select($0, in: suggestedNextTracks) },
                         onAdd: { track in
                             setlist.add(track)
                             Task { await loadSuggestions() }
@@ -70,10 +98,17 @@ struct SetlistBuilderView: View {
             Group {
                 if isDropTargeted {
                     RoundedRectangle(cornerRadius: 10)
-                        .strokeBorder(Color.accentColor, style: StrokeStyle(lineWidth: 2, dash: [6]))
+                        .strokeBorder(Theme.accent, style: StrokeStyle(lineWidth: 2, dash: [6]))
                         .padding(6)
                 }
             }
+        )
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(
+            AmbientBackground(
+                trackColor: previewStore.selectedTrack?.key.map(Theme.keyColor),
+                playing: previewStore.isPlaying
+            )
         )
         .dropDestination(for: String.self) { ids, _ in
             var added = false
@@ -207,106 +242,243 @@ struct SuggestNextView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack {
-                Label("Suggested Next", systemImage: "sparkles")
-                    .font(.caption.bold())
-                    .foregroundStyle(.secondary)
+                SectionLabel(title: "Suggested Next", systemImage: "sparkles")
                 Spacer()
                 if isLoading { ProgressView().controlSize(.mini) }
             }
             ForEach(tracks) { track in
-                HStack(spacing: 6) {
-                    Image(systemName: "circle.fill")
-                        .font(.system(size: 4))
-                        .foregroundStyle(Color.accentColor)
-                    Text(track.title).font(.caption).lineLimit(1)
-                    Text("· \(track.artist)").font(.caption2).foregroundStyle(.secondary).lineLimit(1)
-                    Spacer()
-                    Button("Add") { onAdd(track) }
-                        .buttonStyle(.plain)
-                        .font(.caption2.bold())
-                        .foregroundStyle(Color.accentColor)
-                }
-                .contentShape(Rectangle())
-                .onTapGesture { onSelect(track) }
+                SuggestionRow(track: track, onSelect: onSelect, onAdd: onAdd)
             }
         }
-        .padding(10)
-        .background(Color.accentColor.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
+        .panel(padding: 9)
     }
 }
 
 struct SetlistRow: View {
     let index: Int
     let entry: SetlistEntry
+    var isSelected = false
+    var isPlaying = false
+    var energy: Double? = nil
     let transitionFromPrevious: TransitionScore?
+    var isFirst = false
+    var mixPlan: MixPlan? = nil
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            if let transition = transitionFromPrevious {
-                TransitionBadge(score: transition)
+        VStack(alignment: .leading, spacing: 0) {
+            if !isFirst {
+                TransitionConnector(score: transitionFromPrevious, plan: mixPlan)
             }
-            HStack(spacing: 8) {
-                Text("\(index).")
-                    .font(.caption.monospacedDigit())
-                    .foregroundStyle(.secondary)
-                    .frame(width: 22, alignment: .trailing)
+            HStack(spacing: 10) {
+                Group {
+                    if isPlaying {
+                        NowPlayingBars(color: .black)
+                    } else {
+                        Text("\(index)")
+                            .font(.system(size: 11, weight: .bold).monospacedDigit())
+                            .foregroundStyle(isSelected ? Color.black : .secondary)
+                    }
+                }
+                .frame(width: 22, height: 22)
+                .background(Circle().fill(isSelected ? Theme.accent : Theme.panelStrong))
+                TrackArt(track: entry.track, size: 32, glow: isPlaying)
                 VStack(alignment: .leading, spacing: 1) {
-                    Text(entry.track.title).lineLimit(1).truncationMode(.tail)
+                    Text(entry.track.title)
+                        .font(.system(size: 12.5, weight: .medium))
+                        .foregroundStyle(isPlaying ? Theme.accent : .primary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
                     Text(entry.track.artist)
-                        .font(.caption)
+                        .font(.system(size: 11))
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                         .truncationMode(.tail)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
 
-                if let bpm = entry.track.bpm {
-                    Text(String(format: "%.0f", bpm))
-                        .font(.caption.monospacedDigit())
-                        .frame(width: 32, alignment: .trailing)
-                        .fixedSize()
-                }
-                if let key = entry.track.key {
-                    Text(key.description)
-                        .font(.caption.monospacedDigit())
-                        .padding(.horizontal, 6).padding(.vertical, 2)
-                        .background(.quaternary, in: Capsule())
-                        .fixedSize()
-                }
                 if entry.pinned {
                     Image(systemName: "pin.fill")
                         .font(.caption)
-                        .foregroundStyle(.blue)
+                        .foregroundStyle(Theme.accent)
+                        .help("Pinned - Auto-Sequence keeps it in this position")
                 }
+                EnergyMeter(energy: energy)
+                BPMLabel(bpm: entry.track.bpm)
+                KeyBadge(key: entry.track.key)
             }
-            .padding(.vertical, 4)
-            .padding(.horizontal, 6)
-            .background(RoundedRectangle(cornerRadius: 7).fill(Color.primary.opacity(0.035)))
+            .padding(.vertical, 6)
+            .padding(.horizontal, 8)
+            .rowBackground(selected: isSelected)
         }
     }
 }
 
-struct TransitionBadge: View {
-    let score: TransitionScore
+/// The link between two setlist tracks: transition quality, BPM/key
+/// change, and the phrase-aligned mix point, drawn as a short rail so
+/// the set reads top to bottom like a timeline.
+struct TransitionConnector: View {
+    let score: TransitionScore?
+    let plan: MixPlan?
 
-    var color: Color {
-        switch score.qualityLabel {
-        case "Smooth": return .green
-        case "OK": return .yellow
-        default: return .red
+    private var label: String { score?.qualityLabel ?? "Unscored" }
+    private var color: Color { score == nil ? Color.secondary : Theme.qualityColor(label) }
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 10) {
+            Rectangle()
+                .fill(color.opacity(score == nil ? 0.3 : 0.7))
+                .frame(width: 2)
+                .frame(maxHeight: .infinity)
+                .padding(.leading, 18)
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 6) {
+                    Text(label.uppercased())
+                        .font(.system(size: 9, weight: .heavy))
+                        .tracking(0.5)
+                        .foregroundStyle(color)
+                    if let score {
+                        Text(bpmText(score))
+                        Text("·").foregroundStyle(.quaternary)
+                        Text(keyText(score))
+                    } else {
+                        Text("needs BPM, key and vibe on both tracks")
+                    }
+                    if let plan {
+                        Text("·").foregroundStyle(.quaternary)
+                        Image(systemName: "arrow.triangle.merge")
+                            .foregroundStyle(Theme.accent)
+                        Text("in at \(formatTime(plan.startInA))")
+                            .foregroundStyle(.primary)
+                        Text(plan.blendBars > 0 ? "\(plan.blendBars)-bar blend" : "quick swap")
+                    }
+                }
+                .font(.system(size: 10.5).monospacedDigit())
+                .foregroundStyle(.secondary)
+                if let plan {
+                    Text(planDetail(plan))
+                        .font(.system(size: 10))
+                        .foregroundStyle(.tertiary)
+                    ForEach(plan.warnings, id: \.self) { warning in
+                        Label(warning, systemImage: "exclamationmark.triangle.fill")
+                            .font(.system(size: 10))
+                            .foregroundStyle(Theme.ok)
+                    }
+                }
+            }
+            .padding(.vertical, 5)
+        }
+        .help(plan == nil
+              ? "Transition score from BPM, key and vibe"
+              : "Phrase-aligned blend from Rekordbox phrase analysis: start this track so its intro ends exactly as the previous track's last phrase ends.")
+    }
+
+    private func bpmText(_ score: TransitionScore) -> String {
+        score.bpmDelta < 0.5 ? "same BPM" : String(format: "±%.0f BPM", score.bpmDelta)
+    }
+
+    private func keyText(_ score: TransitionScore) -> String {
+        switch score.keyDistance {
+        case 0: return "same key"
+        case ..<1.6: return "harmonic"
+        case ..<3: return "key shift"
+        default: return "key clash"
         }
     }
 
+    private func planDetail(_ plan: MixPlan) -> String {
+        var parts = ["\(plan.barsBeforeEnd) bars before the end, over the \(plan.aPhraseAtStart)"]
+        if let lands = plan.bLandsOn { parts.append("next track's \(lands) lands as this ends") }
+        return parts.joined(separator: " · ")
+    }
+}
+
+/// Whole-set summary: running time, BPM range, and the energy curve.
+struct SetOverviewView: View {
+    let tracks: [Track]
+
     var body: some View {
-        HStack(spacing: 5) {
-            Circle().fill(color).frame(width: 6, height: 6)
-            Text(score.qualityLabel)
-                .font(.caption2.bold())
-                .foregroundStyle(color)
-            Text("· Δ\(String(format: "%.0f", score.bpmDelta)) BPM · key dist \(String(format: "%.1f", score.keyDistance))")
-                .font(.caption2)
-                .foregroundStyle(.secondary)
+        HStack(spacing: 16) {
+            stat("Tracks", "\(tracks.count)")
+            stat("Length", lengthText)
+            stat("BPM", bpmText)
+            VStack(alignment: .leading, spacing: 3) {
+                SectionLabel(title: "Energy")
+                EnergyCurve(values: tracks.map { $0.vibe?.energy })
+                    .frame(height: 30)
+            }
+            .frame(maxWidth: .infinity)
         }
-        .padding(.leading, 4)
+        .panel(padding: 10)
+    }
+
+    private func stat(_ title: String, _ value: String) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            SectionLabel(title: title)
+            Text(value)
+                .font(.system(size: 15, weight: .semibold).monospacedDigit())
+        }
+        .fixedSize()
+    }
+
+    private var lengthText: String {
+        let total = tracks.compactMap(\.durationSeconds).reduce(0, +)
+        guard total > 0 else { return "—" }
+        let minutes = Int(total / 60)
+        return minutes >= 60 ? "\(minutes / 60)h \(minutes % 60)m" : "\(minutes)m"
+    }
+
+    private var bpmText: String {
+        let bpms = tracks.compactMap(\.bpm).filter { $0 > 0 }
+        guard let lo = bpms.min(), let hi = bpms.max() else { return "—" }
+        return Int(lo.rounded()) == Int(hi.rounded())
+            ? String(format: "%.0f", lo)
+            : String(format: "%.0f–%.0f", lo, hi)
+    }
+}
+
+/// Smooth energy line across the set; gaps where a track isn't analyzed.
+struct EnergyCurve: View {
+    let values: [Double?]
+
+    var body: some View {
+        GeometryReader { geo in
+            let points = values.enumerated().compactMap { i, v -> CGPoint? in
+                guard let v else { return nil }
+                let x = values.count > 1 ? geo.size.width * CGFloat(i) / CGFloat(values.count - 1) : geo.size.width / 2
+                return CGPoint(x: x, y: geo.size.height * (1 - CGFloat(min(max(v, 0), 1))))
+            }
+            ZStack {
+                if points.count > 1 {
+                    Path { path in
+                        path.move(to: CGPoint(x: points[0].x, y: geo.size.height))
+                        for p in points { path.addLine(to: p) }
+                        path.addLine(to: CGPoint(x: points.last!.x, y: geo.size.height))
+                        path.closeSubpath()
+                    }
+                    .fill(LinearGradient(
+                        colors: [Theme.energyColor(0.9).opacity(0.35), Theme.energyColor(0.1).opacity(0.05)],
+                        startPoint: .top, endPoint: .bottom))
+                    Path { path in
+                        path.move(to: points[0])
+                        for p in points.dropFirst() { path.addLine(to: p) }
+                    }
+                    .stroke(
+                        LinearGradient(colors: [Theme.energyColor(0.15), Theme.energyColor(0.85)],
+                                       startPoint: .bottom, endPoint: .top),
+                        style: StrokeStyle(lineWidth: 2, lineCap: .round, lineJoin: .round))
+                }
+                ForEach(Array(points.enumerated()), id: \.offset) { _, p in
+                    Circle()
+                        .fill(Theme.energyColor(1 - Double(p.y / max(geo.size.height, 1))))
+                        .frame(width: 4, height: 4)
+                        .position(p)
+                }
+                if points.isEmpty {
+                    Text("Analyze tracks to see the energy curve")
+                        .font(.caption2)
+                        .foregroundStyle(.tertiary)
+                }
+            }
+        }
     }
 }

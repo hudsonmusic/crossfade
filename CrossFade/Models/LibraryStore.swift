@@ -40,6 +40,29 @@ struct PlaylistsResponse: Decodable {
     var source: RekordboxSource?
 }
 
+/// Collects streamed `MB {"id", "info"}` lines from the engine's
+/// musicbrainz action until the main actor applies them.
+final class MusicBrainzInbox: @unchecked Sendable {
+    private struct Line: Decodable { var id: String; var info: MusicBrainzInfo }
+    private let lock = NSLock()
+    private var infos: [String: MusicBrainzInfo] = [:]
+
+    func receive(_ line: String) -> Int {
+        lock.lock(); defer { lock.unlock() }
+        if line.hasPrefix("MB "), let data = line.dropFirst(3).data(using: .utf8),
+           let parsed = try? JSONDecoder().decode(Line.self, from: data) {
+            infos[parsed.id] = parsed.info
+        }
+        return infos.count
+    }
+
+    func drain() -> [String: MusicBrainzInfo] {
+        lock.lock(); defer { lock.unlock() }
+        defer { infos = [:] }
+        return infos
+    }
+}
+
 /// Final stdout result of the engine's `analyze_vibe` action. Per-track
 /// results arrive earlier, streamed on stderr (see VibeInbox).
 struct VibeAnalysisSummary: Decodable {
@@ -57,6 +80,9 @@ final class VibeInbox: @unchecked Sendable {
     private let lock = NSLock()
     private var vibes: [String: VibeProfile] = [:]
     private var failed: Set<String> = []
+    private var embedded: Set<String> = []
+    /// Every id that got a sound fingerprint this run (never drained).
+    private(set) var allEmbedded: Set<String> = []
 
     /// Parses one stderr line; returns how many results are waiting.
     func receive(_ line: String) -> Int {
@@ -69,14 +95,23 @@ final class VibeInbox: @unchecked Sendable {
         } else if line.hasPrefix("VIBE_FAILED "), let data = line.dropFirst(12).data(using: .utf8),
                   let miss = try? decoder.decode(Miss.self, from: data) {
             failed.insert(miss.id)
+        } else if line.hasPrefix("EMBEDDED "), let data = line.dropFirst(9).data(using: .utf8),
+                  let hit = try? decoder.decode(Miss.self, from: data) {
+            embedded.insert(hit.id)
+            allEmbedded.insert(hit.id)
         }
-        return vibes.count + failed.count
+        return vibes.count + failed.count + embedded.count
     }
 
-    func drain() -> (vibes: [String: VibeProfile], failed: Set<String>) {
+    func drain() -> (vibes: [String: VibeProfile], failed: Set<String>, embedded: Set<String>) {
         lock.lock(); defer { lock.unlock() }
-        defer { vibes = [:]; failed = [] }
-        return (vibes, failed)
+        defer { vibes = [:]; failed = []; embedded = [] }
+        return (vibes, failed, embedded)
+    }
+
+    func embeddedSoFar() -> Set<String> {
+        lock.lock(); defer { lock.unlock() }
+        return allEmbedded
     }
 }
 
@@ -98,17 +133,44 @@ final class LibraryStore: ObservableObject {
     /// Ids whose files couldn't be analyzed this session (missing or
     /// undecodable) - skipped on later runs so they aren't retried forever.
     private var failedAnalysisIds: Set<String> = []
+    /// Tracks the engine couldn't fingerprint this session (e.g. the
+    /// Essentia model isn't available) - not retried until relaunch.
+    private var noSoundProfileIds: Set<String> = []
+    @Published private(set) var isLookingUpMusicBrainz = false
+    @Published private(set) var musicBrainzProgress: EngineProgress?
+    private var musicBrainzTask: Task<Void, Never>?
     private var analysisTask: Task<Void, Never>?
 
+    /// The library's current copy of a track. Setlists store their own
+    /// copies, which go stale when a re-import adds data (phrases, vibe);
+    /// views use this so they always show the freshest analysis.
+    func latest(_ track: Track) -> Track {
+        tracks.first { $0.id == track.id } ?? track
+    }
+
     /// Tracks that still need vibe analysis and have a file to analyze.
+    /// Vibe and/or a sound fingerprint ("Sounds Like") still missing.
     var tracksNeedingAnalysis: [Track] {
-        tracks.filter { $0.vibe == nil && !$0.filePath.isEmpty && !failedAnalysisIds.contains($0.id) }
+        tracks.filter { track in
+            guard !track.filePath.isEmpty, !failedAnalysisIds.contains(track.id) else { return false }
+            return track.vibe == nil
+                || (Self.wantsSoundProfiles && track.hasSoundProfile != true && !noSoundProfileIds.contains(track.id))
+        }
     }
 
     init() {
         if let saved = Persistence.load([Track].self, from: Persistence.libraryFile) {
             tracks = saved
         }
+    }
+
+    /// Shows an engine error to the user - except cancellation, which is
+    /// routine: SwiftUI cancels a view's `.task` whenever its id changes
+    /// (e.g. suggestions reload as tracks are added), and the engine run
+    /// for the stale request is stopped on purpose. Not an error.
+    private func report(_ error: Error) {
+        if error is CancellationError || Task.isCancelled { return }
+        lastError = error.localizedDescription
     }
 
     /// Lets the user fix bad/missing metadata in place (folder-import titles
@@ -128,9 +190,32 @@ final class LibraryStore: ObservableObject {
 
     /// Removes every track from the library in one go (one save, not one
     /// per track). Like removeTrack, saved setlists are left untouched.
+    private static var cleanNames: Bool { Prefs.bool(Prefs.cleanNames, default: true) }
+
+    private static var wantsSoundProfiles: Bool { Prefs.bool(Prefs.buildSoundProfiles, default: true) }
+
+    /// Engine worker count from Preferences → Analysis → CPU use (0 = engine default).
+    private static var analysisWorkers: Int {
+        (AnalysisCPU(rawValue: Prefs.string(Prefs.analysisCPU) ?? "") ?? .balanced).workers ?? 0
+    }
+
+    /// Deletes all saved analysis (index, sound profiles, waveforms). The
+    /// library keeps the vibe values it shows; sound profiles are rebuilt
+    /// on the next Analyze.
+    func clearSavedAnalysis() {
+        cancelVibeAnalysis()
+        AnalysisStorage.clear()
+        noSoundProfileIds = []
+        var updated = tracks
+        for idx in updated.indices { updated[idx].hasSoundProfile = nil }
+        tracks = updated
+    }
+
     func clearLibrary() {
         cancelVibeAnalysis()
+        cancelMusicBrainzLookup()
         failedAnalysisIds = []
+        noSoundProfileIds = []
         tracks = []
     }
 
@@ -143,14 +228,14 @@ final class LibraryStore: ObservableObject {
         }
         do {
             let response: AnalyzeResponse = try await EngineBridge.run(
-                command: ["action": "analyze", "folder": folderPath],
+                command: ["action": "analyze", "folder": folderPath, "clean_names": Self.cleanNames],
                 onProgress: { [weak self] progress in
-                    Task { @MainActor in self?.importProgress = progress }
+                    Task { @MainActor [weak self] in self?.importProgress = progress }
                 }
             )
             merge(response.tracks)
         } catch {
-            lastError = error.localizedDescription
+            report(error)
         }
     }
 
@@ -166,14 +251,14 @@ final class LibraryStore: ObservableObject {
         }
         do {
             let response: AnalyzeResponse = try await EngineBridge.run(
-                command: ["action": "analyze", "files": paths],
+                command: ["action": "analyze", "files": paths, "clean_names": Self.cleanNames],
                 onProgress: { [weak self] progress in
-                    Task { @MainActor in self?.importProgress = progress }
+                    Task { @MainActor [weak self] in self?.importProgress = progress }
                 }
             )
             merge(response.tracks)
         } catch {
-            lastError = error.localizedDescription
+            report(error)
         }
     }
 
@@ -185,21 +270,26 @@ final class LibraryStore: ObservableObject {
             importProgress = nil
         }
         do {
-            var command: [String: Any] = ["action": "import_rekordbox"]
+            var command: [String: Any] = ["action": "import_rekordbox", "clean_names": Self.cleanNames]
             if let databasePath { command["database_path"] = databasePath }
             if let playlistId { command["playlist_id"] = playlistId }
             let response: AnalyzeResponse = try await EngineBridge.run(
                 command: command,
                 onProgress: { [weak self] progress in
-                    Task { @MainActor in self?.importProgress = progress }
+                    Task { @MainActor [weak self] in self?.importProgress = progress }
                 }
             )
             merge(response.tracks)
             // Rekordbox supplies BPM/key but not vibe - fill it in now,
-            // in the background, so the tracks are fully usable.
-            startVibeAnalysis()
+            // in the background (only songs never analyzed before: the
+            // rest came back with their saved analysis).
+            if Prefs.bool(Prefs.autoAnalyze, default: true) { startVibeAnalysis() }
+            if Prefs.bool(Prefs.autoMusicBrainz, default: false) {
+                let ids = Set(response.tracks.map(\.id))
+                startMusicBrainzLookup(tracks.filter { ids.contains($0.id) })
+            }
         } catch {
-            lastError = error.localizedDescription
+            report(error)
         }
     }
 
@@ -221,23 +311,39 @@ final class LibraryStore: ObservableObject {
                 let _: VibeAnalysisSummary = try await EngineBridge.run(
                     command: [
                         "action": "analyze_vibe",
-                        "tracks": pending.map { ["id": $0.id, "filePath": $0.filePath] },
+                        "workers": Self.analysisWorkers,
+                        "tracks": pending.map { track -> [String: Any] in
+                            [
+                                "id": track.id,
+                                "filePath": track.filePath,
+                                "needsVibe": track.vibe == nil,
+                                "needsEmbedding": Self.wantsSoundProfiles && track.hasSoundProfile != true,
+                            ]
+                        },
                     ],
                     onProgress: { progress in
-                        Task { @MainActor in self?.analysisProgress = progress }
+                        Task { @MainActor [weak self] in self?.analysisProgress = progress }
                     },
                     onLine: { line in
                         // Apply in chunks: every track would mean a disk
                         // save + SwiftUI update per result.
                         if inbox.receive(line) >= 25 {
-                            Task { @MainActor in self?.drain(inbox) }
+                            Task { @MainActor [weak self] in self?.drain(inbox) }
                         }
                     }
                 )
+                // Finished: tracks that needed a fingerprint but didn't get
+                // one can't be fingerprinted (model unavailable / decode
+                // error) - stop listing them as needing analysis.
+                let embedded = inbox.embeddedSoFar()
+                let missing = pending
+                    .filter { Self.wantsSoundProfiles && $0.hasSoundProfile != true && !embedded.contains($0.id) }
+                    .map(\.id)
+                self?.noSoundProfileIds.formUnion(missing)
             } catch is CancellationError {
                 // Stopped by the user - everything received so far is kept.
             } catch {
-                self?.lastError = "Vibe analysis stopped: \(error.localizedDescription)"
+                self?.lastError = "Analysis stopped: \(error.localizedDescription)"
             }
             // The engine has exited and every stderr line has been read by
             // now, so this final drain picks up whatever is left.
@@ -255,13 +361,96 @@ final class LibraryStore: ObservableObject {
     }
 
     private func drain(_ inbox: VibeInbox) {
-        let (vibes, failedIds) = inbox.drain()
+        let (vibes, failedIds, embedded) = inbox.drain()
         failedAnalysisIds.formUnion(failedIds)
-        guard !vibes.isEmpty else { return }
+        guard !vibes.isEmpty || !embedded.isEmpty else { return }
         // One assignment per chunk (one disk save), not one per track.
         var updated = tracks
         for idx in updated.indices {
-            if let vibe = vibes[updated[idx].id] { updated[idx].vibe = vibe }
+            let id = updated[idx].id
+            if let vibe = vibes[id] { updated[idx].vibe = vibe }
+            if embedded.contains(id) { updated[idx].hasSoundProfile = true }
+        }
+        tracks = updated
+    }
+
+    // MARK: - Sounds Like
+
+    /// Library tracks that sound most like `track` (Discogs-EffNet sound
+    /// fingerprints, nudged by MusicBrainz label/genre matches). Returns
+    /// nil if this track has no fingerprint yet.
+    func similarTracks(to track: Track, limit: Int = 8) async -> [SimilarTrack]? {
+        struct Result: Decodable { var id: String; var score: Double; var reasons: [String] }
+        struct Response: Decodable { var available: Bool; var results: [Result] }
+        do {
+            let response: Response = try await EngineBridge.run(command: [
+                "action": "similar", "track_id": track.id, "file_path": track.filePath, "limit": limit,
+                "candidates": tracks
+                    .filter { $0.hasSoundProfile == true && $0.id != track.id }
+                    .map { ["id": $0.id, "filePath": $0.filePath] },
+            ])
+            guard response.available else { return nil }
+            let byId = Dictionary(tracks.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+            return response.results.compactMap { r in
+                byId[r.id].map { SimilarTrack(track: $0, score: r.score, reasons: r.reasons) }
+            }
+        } catch {
+            return nil
+        }
+    }
+
+    // MARK: - MusicBrainz
+
+    /// Looks up release info (label, year, genres) on MusicBrainz for the
+    /// given tracks - or every track not looked up yet - in the
+    /// background. Slow by design (MusicBrainz allows ~1 request/second),
+    /// results are saved as they arrive, and each track is only ever
+    /// looked up once. Only artist + title are sent.
+    func startMusicBrainzLookup(_ only: [Track]? = nil) {
+        guard !isLookingUpMusicBrainz else { return }
+        let pending = (only ?? tracks).filter { $0.musicBrainz == nil }
+        guard !pending.isEmpty else { return }
+        isLookingUpMusicBrainz = true
+        musicBrainzProgress = EngineProgress(current: 0, total: pending.count, label: "starting…")
+        let inbox = MusicBrainzInbox()
+        musicBrainzTask = Task { [weak self] in
+            struct Summary: Decodable { var matched: Int; var checked: Int }
+            do {
+                let _: Summary = try await EngineBridge.run(
+                    command: [
+                        "action": "musicbrainz",
+                        "tracks": pending.map { ["id": $0.id, "title": $0.title, "artist": $0.artist] },
+                    ],
+                    onProgress: { progress in
+                        Task { @MainActor [weak self] in self?.musicBrainzProgress = progress }
+                    },
+                    onLine: { line in
+                        if inbox.receive(line) >= 10 {
+                            Task { @MainActor [weak self] in self?.applyMusicBrainz(inbox) }
+                        }
+                    }
+                )
+            } catch is CancellationError {
+            } catch {
+                self?.lastError = "MusicBrainz lookup stopped: \(error.localizedDescription)"
+            }
+            self?.applyMusicBrainz(inbox)
+            self?.isLookingUpMusicBrainz = false
+            self?.musicBrainzProgress = nil
+            self?.musicBrainzTask = nil
+        }
+    }
+
+    func cancelMusicBrainzLookup() {
+        musicBrainzTask?.cancel()
+    }
+
+    private func applyMusicBrainz(_ inbox: MusicBrainzInbox) {
+        let infos = inbox.drain()
+        guard !infos.isEmpty else { return }
+        var updated = tracks
+        for idx in updated.indices {
+            if let info = infos[updated[idx].id] { updated[idx].musicBrainz = info }
         }
         tracks = updated
     }
@@ -275,7 +464,7 @@ final class LibraryStore: ObservableObject {
             if let databasePath { command["database_path"] = databasePath }
             return try await EngineBridge.run(command: command)
         } catch {
-            lastError = error.localizedDescription
+            report(error)
             return nil
         }
     }
@@ -291,7 +480,7 @@ final class LibraryStore: ObservableObject {
             ])
             return response.orderedTrackIds
         } catch {
-            lastError = error.localizedDescription
+            report(error)
             return nil
         }
     }
@@ -306,7 +495,7 @@ final class LibraryStore: ObservableObject {
             let response: SuggestResponse = try await EngineBridge.run(command: command)
             return response.suggestions
         } catch {
-            lastError = error.localizedDescription
+            report(error)
             return []
         }
     }
@@ -322,7 +511,7 @@ final class LibraryStore: ObservableObject {
             let response: SuggestResponse = try await EngineBridge.run(command: command)
             return response.suggestions
         } catch {
-            lastError = error.localizedDescription
+            report(error)
             return []
         }
     }
@@ -339,6 +528,8 @@ final class LibraryStore: ObservableObject {
                 // Re-importing from Rekordbox brings no vibe; keep the one
                 // already analyzed rather than wiping it.
                 if track.vibe == nil { track.vibe = updated[idx].vibe }
+                if track.hasSoundProfile == nil { track.hasSoundProfile = updated[idx].hasSoundProfile }
+                if track.musicBrainz == nil { track.musicBrainz = updated[idx].musicBrainz }
                 updated[idx] = track
             } else {
                 updated.append(track)

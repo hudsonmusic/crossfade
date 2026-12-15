@@ -14,6 +14,7 @@ struct LibraryView: View {
     @State private var showOpeners = true
     @State private var compatibleOnly = false
     @State private var confirmingClear = false
+    @AppStorage(Prefs.mixableBpmRange) private var mixableBpmRange = 6.0
 
     enum SortField: String, CaseIterable, Identifiable {
         case title = "Title", bpm = "BPM", key = "Key", energy = "Energy"
@@ -32,11 +33,13 @@ struct LibraryView: View {
                 $0.artist.localizedCaseInsensitiveContains(filterText)
             }
         if compatibleOnly, let lastKey = lastSetlistTrack?.key {
+            let lastBpm = lastSetlistTrack?.bpm
             // "Compatible" = Smooth or OK by the same key-distance scale
             // TransitionBadge uses (< 2.0 on the 0...~4 scale from
             // CamelotKey.distance), not just a strict wheel-neighbor check.
             filtered = filtered.filter { track in
                 guard let key = track.key else { return false }
+                if let lastBpm, let bpm = track.bpm, abs(bpm - lastBpm) > mixableBpmRange { return false }
                 return lastKey.distance(to: key) < 2.0
             }
         }
@@ -55,35 +58,49 @@ struct LibraryView: View {
     var body: some View {
         VStack(spacing: 0) {
             VStack(alignment: .leading, spacing: 8) {
-                HStack(spacing: 8) {
+                HStack(spacing: 7) {
                     Image(systemName: "magnifyingglass")
                         .foregroundStyle(.secondary)
-                        .font(.caption)
-                    TextField("Filter", text: $filterText)
+                        .font(.system(size: 11, weight: .semibold))
+                    TextField("Search title or artist", text: $filterText)
                         .textFieldStyle(.plain)
+                    if !filterText.isEmpty {
+                        Button { filterText = "" } label: {
+                            Image(systemName: "xmark.circle.fill").foregroundStyle(.tertiary)
+                        }
+                        .buttonStyle(.plain)
+                    }
                 }
-                .padding(.horizontal, 8)
-                .padding(.vertical, 6)
-                .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 8))
+                .padding(.horizontal, 9)
+                .padding(.vertical, 7)
+                .background(Theme.panelStrong, in: RoundedRectangle(cornerRadius: 8))
+                .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Theme.hairline, lineWidth: 0.5))
 
-                HStack(spacing: 10) {
+                HStack(spacing: 8) {
                     Picker("Sort", selection: $sortField) {
                         ForEach(SortField.allCases) { Text($0.rawValue).tag($0) }
                     }
-                    .pickerStyle(.menu)
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
                     .controlSize(.small)
+                    .frame(maxWidth: 230)
+
+                    Spacer(minLength: 0)
 
                     if lastSetlistTrack != nil {
                         Toggle(isOn: $compatibleOnly) {
-                            Text("Mixes with last track")
+                            Label("Mixable", systemImage: "link")
                         }
-                        .toggleStyle(.checkbox)
-                        .font(.caption)
+                        .toggleStyle(.button)
                         .controlSize(.small)
+                        .tint(Theme.accent)
+                        .help("Only show tracks whose key mixes with the last track in your set")
                     }
                 }
             }
-            .padding(10)
+            .padding(.horizontal, 10)
+            .padding(.top, 8)
+            .padding(.bottom, 10)
 
             if library.isImporting {
                 ImportProgressView(progress: library.importProgress)
@@ -92,7 +109,7 @@ struct LibraryView: View {
             } else if library.isAnalyzing {
                 HStack(alignment: .top) {
                     ImportProgressView(progress: library.analysisProgress.map {
-                        EngineProgress(current: $0.current, total: $0.total, label: "Analyzing vibe - \($0.label)")
+                        EngineProgress(current: $0.current, total: $0.total, label: "Analyzing \($0.label)")
                     })
                     Button("Stop") { library.cancelVibeAnalysis() }
                         .controlSize(.small)
@@ -103,13 +120,28 @@ struct LibraryView: View {
             } else if !library.tracksNeedingAnalysis.isEmpty {
                 let count = library.tracksNeedingAnalysis.count
                 HStack {
-                    Label("\(count) track\(count == 1 ? "" : "s") need vibe analysis", systemImage: "waveform.badge.exclamationmark")
-                        .font(.caption)
-                        .foregroundStyle(.orange)
+                    Label("\(count) track\(count == 1 ? "" : "s") need analysis", systemImage: "waveform.badge.exclamationmark")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(Theme.ok)
                     Spacer()
                     Button("Analyze") { library.startVibeAnalysis() }
                         .controlSize(.small)
-                        .help("Measures energy, percussiveness, density and brightness - used by Good Openers, Energy sort and Auto-Sequence")
+                        .buttonStyle(.borderedProminent)
+                        .tint(Theme.accent)
+                        .help("Vibe (energy, percussiveness, density, brightness - for Good Openers, Energy sort and Auto-Sequence), then a sound profile for Sounds Like")
+                }
+                .padding(.horizontal, 10)
+                .padding(.bottom, 8)
+            }
+
+            if library.isLookingUpMusicBrainz {
+                HStack(alignment: .top) {
+                    ImportProgressView(progress: library.musicBrainzProgress.map {
+                        EngineProgress(current: $0.current, total: $0.total, label: "MusicBrainz - \($0.label)")
+                    })
+                    Button("Stop") { library.cancelMusicBrainzLookup() }
+                        .controlSize(.small)
+                        .help("Stops right away; results so far are kept")
                 }
                 .padding(.horizontal, 10)
                 .padding(.bottom, 8)
@@ -120,17 +152,39 @@ struct LibraryView: View {
                     tracks: openerTracks,
                     isLoading: isLoadingOpeners,
                     onRefresh: { Task { await loadOpeners() } },
-                    onSelect: { previewStore.selectedTrack = $0 },
+                    onSelect: { previewStore.select($0, in: openerTracks) },
                     onAdd: { setlist.add($0) }
                 )
                 .padding(.horizontal, 10)
                 .padding(.bottom, 8)
             }
 
+            if library.tracks.isEmpty && !library.isImporting {
+                ContentUnavailableView {
+                    Label("Your library is empty", systemImage: "square.stack.3d.down.right")
+                } description: {
+                    Text("Import a Rekordbox USB or collection to bring in keys, beat grids and phrases - or drop audio files here.")
+                } actions: {
+                    Button("Import from Rekordbox…") {
+                        NotificationCenter.default.post(name: .importRekordboxRequested, object: nil)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(Theme.accent)
+                    Button("Import Folder…") {
+                        NotificationCenter.default.post(name: .importFolderRequested, object: nil)
+                    }
+                }
+                .frame(maxHeight: .infinity)
+            } else {
+            ScrollViewReader { proxy in
             List(filteredSorted) { track in
-                LibraryRow(track: track)
+                LibraryRow(
+                    track: track,
+                    isSelected: previewStore.selectedTrack?.id == track.id,
+                    isPlaying: previewStore.isPlaying && previewStore.selectedTrack?.id == track.id
+                )
                     .listRowSeparator(.hidden)
-                    .listRowInsets(EdgeInsets(top: 3, leading: 10, bottom: 3, trailing: 10))
+                    .listRowInsets(EdgeInsets(top: 2, leading: 8, bottom: 2, trailing: 8))
                     .contextMenu {
                         Button("Add to Setlist") { setlist.add(track) }
                         Button("Edit Info…") { editingTrack = track }
@@ -140,17 +194,25 @@ struct LibraryView: View {
                         }
                     }
                     .draggable(track.id) {
-                        LibraryRow(track: track).frame(width: 260)
+                        LibraryRow(track: track, isSelected: false).frame(width: 260)
                     }
-                    .onTapGesture { previewStore.selectedTrack = track }
+                    .onTapGesture { previewStore.select(track, in: filteredSorted) }
                     .simultaneousGesture(TapGesture(count: 2).onEnded { setlist.add(track) })
             }
-            .listStyle(.inset)
+            .listStyle(.plain)
             .scrollContentBackground(.hidden)
-            .sheet(item: $editingTrack) { track in
-                EditTrackView(track: track) { title, artist in
-                    library.updateTrackInfo(id: track.id, title: title, artist: artist)
-                }
+            .onChange(of: previewStore.selectedTrack?.id) { _, id in
+                guard let id, filteredSorted.contains(where: { $0.id == id }) else { return }
+                // Next run-loop turn: scrolling inside the same update that
+                // redraws the rows is a reentrant NSTableView operation.
+                DispatchQueue.main.async { proxy.scrollTo(id) }
+            }
+            }
+            }
+        }
+        .sheet(item: $editingTrack) { track in
+            EditTrackView(track: track) { title, artist in
+                library.updateTrackInfo(id: track.id, title: title, artist: artist)
             }
         }
         .background(
@@ -158,7 +220,7 @@ struct LibraryView: View {
                 .overlay {
                     if isDropTargeted {
                         RoundedRectangle(cornerRadius: 10)
-                            .strokeBorder(Color.accentColor, style: StrokeStyle(lineWidth: 2, dash: [6]))
+                            .strokeBorder(Theme.accent, style: StrokeStyle(lineWidth: 2, dash: [6]))
                             .padding(6)
                     }
                 }
@@ -180,6 +242,10 @@ struct LibraryView: View {
                         NotificationCenter.default.post(name: .importRekordboxRequested, object: nil)
                     }
                     Text("or drag audio files in from Finder")
+                    Divider()
+                    Button("Look Up Release Info on MusicBrainz") { library.startMusicBrainzLookup() }
+                        .disabled(library.isLookingUpMusicBrainz || library.tracks.isEmpty)
+                    Text("Label, release, year - about 1 track/second; sends only artist + title")
                 }
             }
             ToolbarItem {
@@ -233,9 +299,7 @@ struct OpenerSuggestionsView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack {
-                Label("Good Openers", systemImage: "sunrise.fill")
-                    .font(.caption.bold())
-                    .foregroundStyle(.secondary)
+                SectionLabel(title: "Good Openers", systemImage: "sunrise.fill")
                 Spacer()
                 if isLoading {
                     ProgressView().controlSize(.mini)
@@ -246,6 +310,7 @@ struct OpenerSuggestionsView: View {
                     .buttonStyle(.plain)
                     .font(.caption)
                     .foregroundStyle(.secondary)
+                    .help("New suggestions")
                 }
             }
             if tracks.isEmpty && !isLoading {
@@ -254,92 +319,109 @@ struct OpenerSuggestionsView: View {
                     .foregroundStyle(.tertiary)
             } else {
                 ForEach(tracks) { track in
-                    HStack(spacing: 6) {
-                        Image(systemName: "circle.fill")
-                            .font(.system(size: 4))
-                            .foregroundStyle(Color.accentColor)
-                        Text(track.title)
-                            .font(.caption)
-                            .lineLimit(1)
-                        Text("· \(track.artist)")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                        Spacer()
-                        Button("Add") { onAdd(track) }
-                            .buttonStyle(.plain)
-                            .font(.caption2.bold())
-                            .foregroundStyle(Color.accentColor)
-                    }
-                    .contentShape(Rectangle())
-                    .onTapGesture { onSelect(track) }
+                    SuggestionRow(track: track, onSelect: onSelect, onAdd: onAdd)
                 }
             }
         }
-        .padding(10)
-        .background(Color.accentColor.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
+        .panel(padding: 9)
+    }
+}
+
+/// Compact suggestion line (openers, suggested next): title, artist,
+/// key + BPM, and an add button.
+struct SuggestionRow: View {
+    let track: Track
+    let onSelect: (Track) -> Void
+    let onAdd: (Track) -> Void
+    @State private var hovering = false
+
+    var body: some View {
+        HStack(spacing: 7) {
+            EnergyMeter(energy: track.vibe?.energy, segments: 4)
+            VStack(alignment: .leading, spacing: 0) {
+                Text(track.title).font(.caption.weight(.medium)).lineLimit(1)
+                Text(track.artist).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+            }
+            Spacer(minLength: 4)
+            BPMLabel(bpm: track.bpm)
+            KeyBadge(key: track.key)
+            Button { onAdd(track) } label: {
+                Image(systemName: "plus.circle.fill")
+                    .font(.system(size: 15))
+                    .foregroundStyle(Theme.accent)
+            }
+            .buttonStyle(.plain)
+            .help("Add to the setlist")
+        }
+        .padding(.horizontal, 5)
+        .padding(.vertical, 3)
+        .background(RoundedRectangle(cornerRadius: 6).fill(hovering ? Theme.panelStrong : .clear))
+        .contentShape(Rectangle())
+        .onHover { hovering = $0 }
+        .onTapGesture { onSelect(track) }
     }
 }
 
 struct LibraryRow: View {
     let track: Track
+    var isSelected = false
+    var isPlaying = false
+    @AppStorage(Prefs.showGenre) private var showGenre = true
+    @AppStorage(Prefs.compactRows) private var compact = false
 
     var body: some View {
-        HStack(spacing: 8) {
-            RoundedRectangle(cornerRadius: 2)
-                .fill(energyColor)
-                .frame(width: 3, height: 26)
+        HStack(spacing: 9) {
+            TrackArt(track: track, size: compact ? 20 : 28, glow: isPlaying)
+                .overlay {
+                    if isPlaying {
+                        RoundedRectangle(cornerRadius: 6).fill(.black.opacity(0.45))
+                        NowPlayingBars(color: .white)
+                    }
+                }
 
             VStack(alignment: .leading, spacing: 1) {
                 Text(track.title)
-                    .font(.body)
+                    .font(.system(size: 12.5, weight: .medium))
+                    .foregroundStyle(isPlaying ? Theme.accent : .primary)
                     .lineLimit(1)
                     .truncationMode(.tail)
                 HStack(spacing: 4) {
                     Text(track.artist)
                         .lineLimit(1)
                         .truncationMode(.tail)
-                    if let genre = track.genre {
-                        Text("· \(genre)")
+                    if showGenre, let genre = track.genre {
+                        Text("·").foregroundStyle(.quaternary)
+                        Text(genre)
                             .foregroundStyle(.tertiary)
                             .lineLimit(1)
                             .truncationMode(.tail)
                     }
                 }
-                .font(.caption)
+                .font(.system(size: 11))
                 .foregroundStyle(.secondary)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
 
-            if let bpm = track.bpm {
-                Text(String(format: "%.0f", bpm))
-                    .font(.caption.monospacedDigit())
-                    .frame(width: 32, alignment: .trailing)
-                    .fixedSize()
-            }
-            if let key = track.key {
-                Text(key.description)
-                    .font(.caption.monospacedDigit())
-                    .padding(.horizontal, 6).padding(.vertical, 2)
-                    .background(.quaternary, in: Capsule())
-                    .fixedSize()
+            if track.phrases?.isEmpty == false {
+                Image(systemName: "rectangle.split.3x1.fill")
+                    .font(.system(size: 9))
+                    .foregroundStyle(.tertiary)
+                    .help("Has Rekordbox phrase analysis")
             }
             if !track.isAnalyzed {
                 Image(systemName: "waveform.badge.exclamationmark")
-                    .foregroundStyle(.orange)
+                    .font(.caption)
+                    .foregroundStyle(Theme.ok)
                     .help("Not analyzed yet (no vibe data) - use Analyze above the list")
             }
+            EnergyMeter(energy: track.vibe?.energy)
+            BPMLabel(bpm: track.bpm)
+            KeyBadge(key: track.key)
         }
-        .frame(height: 36)
-        .padding(.horizontal, 6)
-        .background(.background.opacity(0.001)) // keeps the whole row hit-testable
-        .background(RoundedRectangle(cornerRadius: 7).fill(Color.primary.opacity(0.035)))
-    }
-
-    private var energyColor: Color {
-        guard let energy = track.vibe?.energy else { return .secondary.opacity(0.3) }
-        // Low energy = cool blue (good opener), high energy = warm orange/red (peak time).
-        return Color(hue: max(0, 0.62 - energy * 0.62), saturation: 0.65, brightness: 0.85)
+        .frame(height: compact ? 26 : 36)
+        .padding(.horizontal, 8)
+        .contentShape(Rectangle())
+        .rowBackground(selected: isSelected)
     }
 }
 

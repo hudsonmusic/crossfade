@@ -114,6 +114,22 @@ def extract_vibe(path: str) -> dict:
     return _vibe_from_audio(y, sr)
 
 
+def _analyze_audio(y, sr: int, with_embedding: bool):
+    """(vibe, embedding-or-None) from one decode of the track body."""
+    vibe = _vibe_from_audio(y, sr)
+    embedding = None
+    if with_embedding:
+        from . import similarity
+
+        try:
+            embedding = similarity.embed(y, sr)
+        except Exception as exc:  # noqa: BLE001 - vibe is still useful on its own
+            import sys
+
+            print(f"warning: embedding failed: {exc}", file=sys.stderr)
+    return vibe, embedding
+
+
 def _vibe_from_audio(y, sr: int) -> dict:
     import librosa
 
@@ -134,12 +150,12 @@ def _vibe_from_audio(y, sr: int) -> dict:
     return _rounded(energy, percussiveness, density, brightness)
 
 
-def _extract_via_afconvert(path: str) -> dict:
-    """Fallback for files libsndfile can't open (seen on real libraries:
-    some MP3s fail with "bad data offset", typically odd ID3 tags).
-    macOS's own decoder (afconvert, always present) is much more
-    forgiving: decode to a temp mono WAV at the analysis rate, then
-    analyze that."""
+def _load_via_afconvert(path: str):
+    """Fallback decoder for files libsndfile can't open (seen on real
+    libraries: some MP3s fail with "bad data offset", typically odd ID3
+    tags). macOS's own decoder (afconvert, always present) is much more
+    forgiving: decode to a temp mono WAV at the analysis rate, then load
+    the same sections from that."""
     import os
     import subprocess
     import tempfile
@@ -153,21 +169,31 @@ def _extract_via_afconvert(path: str) -> dict:
             capture_output=True,
             timeout=120,
         )
-        return extract_vibe(wav)
+        return _load_body(wav)
     finally:
         os.unlink(wav)
 
 
-def extract_vibe_safe(path: str) -> tuple[str, dict | None, str | None]:
-    """(path, vibe, error) - for process pools, where one undecodable
-    file must not take down the whole batch."""
+def analyze_track_safe(path: str, with_embedding: bool = True, with_vibe: bool = True):
+    """(path, vibe, embedding, error) - for process pools, where one
+    undecodable file must not take down the whole batch."""
     try:
-        return path, extract_vibe(path), None
-    except Exception as first:  # noqa: BLE001
         try:
-            return path, _extract_via_afconvert(path), None
-        except Exception:  # noqa: BLE001 - report the original decode error
-            return path, None, f"{type(first).__name__}: {first}"
+            y, sr = _load_body(path)
+        except Exception as first:  # noqa: BLE001
+            try:
+                y, sr = _load_via_afconvert(path)
+            except Exception:  # noqa: BLE001 - report the original decode error
+                raise first from None
+        if with_vibe:
+            vibe, embedding = _analyze_audio(y, sr, with_embedding)
+        else:
+            from . import similarity
+
+            vibe, embedding = None, similarity.embed(y, sr) if with_embedding else None
+        return path, vibe, embedding, None
+    except Exception as exc:  # noqa: BLE001
+        return path, None, None, f"{type(exc).__name__}: {exc}"
 
 
 def _rounded(energy: float, percussiveness: float, density: float, brightness: float) -> dict:

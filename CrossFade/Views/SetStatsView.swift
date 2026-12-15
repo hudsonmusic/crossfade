@@ -110,13 +110,13 @@ private struct EnergyArcView: View {
                         path.addLine(to: CGPoint(x: x, y: y))
                     }
                 }
-                context.stroke(path, with: .color(.accentColor), style: StrokeStyle(lineWidth: 2, lineJoin: .round))
+                context.stroke(path, with: .color(Theme.accent), style: StrokeStyle(lineWidth: 2, lineJoin: .round))
 
                 var fill = path
                 fill.addLine(to: CGPoint(x: size.width, y: size.height))
                 fill.addLine(to: CGPoint(x: 0, y: size.height))
                 fill.closeSubpath()
-                context.fill(fill, with: .color(.accentColor.opacity(0.12)))
+                context.fill(fill, with: .color(Theme.accent.opacity(0.12)))
             }
         }
     }

@@ -86,7 +86,9 @@ enum EngineBridge {
         // folder, so it lands at Resources/crossfade-engine; the nested
         // path is kept in case the project is ever set to preserve folders.
         if let resourceURL = Bundle.main.resourceURL {
-            for relative in ["crossfade-engine", "PythonEngine/crossfade-engine"] {
+            for relative in ["crossfade-engine.bundle/crossfade-engine",
+                             "PythonEngine/crossfade-engine.bundle/crossfade-engine",
+                             "crossfade-engine", "PythonEngine/crossfade-engine"] {
                 let bundled = resourceURL.appendingPathComponent(relative)
                 if FileManager.default.isExecutableFile(atPath: bundled.path) {
                     return .bundledBinary(bundled)
@@ -163,7 +165,7 @@ enum EngineBridge {
 
     /// Lets a Task cancellation (any thread) terminate the engine process,
     /// including one that hasn't been launched yet when cancel arrives.
-    private final class ProcessHandle: @unchecked Sendable {
+    nonisolated private final class ProcessHandle: @unchecked Sendable {
         private let lock = NSLock()
         private var process: Process?
         private var cancelled = false

@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 
 /// Bar-style waveform from precomputed peak values, with the played
@@ -27,10 +28,11 @@ struct WaveformView: View {
                 let minHeight: CGFloat = 2
 
                 for (index, peak) in peaks.enumerated() {
+                    // Loudness relative to the track's loudest part, with
+                    // a gentle curve that exaggerates the gap between a
+                    // breakdown and the drop.
                     let raw = min(1, CGFloat(peak) / scale)
-                    // sqrt curve: lifts quiet passages so they don't
-                    // disappear, while loud peaks still read as tallest.
-                    let normalized = raw.squareRoot()
+                    let normalized = pow(raw, 1.6)
                     let barHeight = max(minHeight, normalized * size.height * 0.92)
                     let x = CGFloat(index) * barWidth
                     let played = (Double(index) / Double(peaks.count)) <= progress
@@ -40,9 +42,13 @@ struct WaveformView: View {
                         width: max(1, barWidth - gap),
                         height: barHeight
                     )
+                    // Played: accent → pink gradient across the track.
+                    // Unplayed: brighter where it's louder, so drops and
+                    // breakdowns read at a glance.
+                    let along = Double(index) / Double(max(peaks.count - 1, 1))
                     let shading: GraphicsContext.Shading = played
-                        ? .color(Color.accentColor)
-                        : .color(Color.primary.opacity(0.22))
+                        ? .color(Self.blend(Theme.accent, Color(red: 1, green: 0.38, blue: 0.62), along))
+                        : .color(Color.white.opacity(0.12 + 0.32 * Double(normalized)))
                     context.fill(Path(roundedRect: rect, cornerRadius: min(2, barWidth / 2)), with: shading)
                 }
 
@@ -53,7 +59,8 @@ struct WaveformView: View {
                     var line = Path()
                     line.move(to: CGPoint(x: playheadX, y: 0))
                     line.addLine(to: CGPoint(x: playheadX, y: size.height))
-                    context.stroke(line, with: .color(Color.accentColor.opacity(0.9)), lineWidth: 1)
+                    context.stroke(line, with: .color(Theme.accent.opacity(0.35)), lineWidth: 5)
+                    context.stroke(line, with: .color(.white), lineWidth: 1.5)
                 }
             }
             .contentShape(Rectangle())
@@ -70,8 +77,17 @@ struct WaveformView: View {
     /// making every other bar in a quieter track look silent.
     private func normalizationScale(_ peaks: [Float]) -> CGFloat {
         let sorted = peaks.sorted()
-        let idx = min(sorted.count - 1, Int(Double(sorted.count) * 0.9))
+        let idx = min(sorted.count - 1, Int(Double(sorted.count) * 0.98))
         return CGFloat(max(sorted[idx], 0.02))
+    }
+
+    private static func blend(_ a: Color, _ b: Color, _ t: Double) -> Color {
+        let ca = NSColor(a).usingColorSpace(.sRGB) ?? .white
+        let cb = NSColor(b).usingColorSpace(.sRGB) ?? .white
+        let t = CGFloat(min(max(t, 0), 1))
+        return Color(red: ca.redComponent + (cb.redComponent - ca.redComponent) * t,
+                     green: ca.greenComponent + (cb.greenComponent - ca.greenComponent) * t,
+                     blue: ca.blueComponent + (cb.blueComponent - ca.blueComponent) * t)
     }
 
     private func seek(value: DragGesture.Value, in geo: GeometryProxy) {

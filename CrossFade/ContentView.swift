@@ -10,31 +10,18 @@ struct ContentView: View {
     @State private var showingInspector = false
     @State private var rekordboxExport: RekordboxExportResult?
     @State private var isExportingRekordbox = false
+    @State private var keyboard = KeyboardControls()
 
     var body: some View {
-        NavigationSplitView {
-            LibraryView()
-                .navigationSplitViewColumnWidth(min: 320, ideal: 380, max: 480)
-        } detail: {
-            SetlistBuilderView()
-                .toolbar {
-                    ToolbarItem {
-                        Button {
-                            showingInspector.toggle()
-                        } label: {
-                            Image(systemName: "info.circle")
-                        }
-                        .help("Track details")
-                    }
-                }
-        }
-        .safeAreaInset(edge: .bottom) {
+        // Player bar sits *below* the split view (not a safe-area inset
+        // over it): NavigationSplitView columns don't honor an outer
+        // safeAreaInset, so the bar used to cover the bottom of the lists.
+        VStack(spacing: 0) {
+            mainSplit
             PreviewBar()
         }
-        .inspector(isPresented: $showingInspector) {
-            TrackInspectorView(track: previewStore.selectedTrack)
-                .inspectorColumnWidth(min: 240, ideal: 280, max: 360)
-        }
+        .background(Color(nsColor: .windowBackgroundColor))
+        .onAppear { keyboard.install(preview: previewStore) }
         .onReceive(NotificationCenter.default.publisher(for: .importFolderRequested)) { _ in
             presentFolderPicker()
         }
@@ -62,10 +49,33 @@ struct ContentView: View {
         .sheet(isPresented: $showingRekordboxImport) {
             RekordboxImportView()
         }
-        .alert("Import error", isPresented: .constant(library.lastError != nil)) {
+        .alert("Something went wrong", isPresented: .constant(library.lastError != nil)) {
             Button("OK") { library.lastError = nil }
         } message: {
             Text(library.lastError ?? "")
+        }
+    }
+
+    private var mainSplit: some View {
+        NavigationSplitView {
+            LibraryView()
+                .navigationSplitViewColumnWidth(min: 340, ideal: 420, max: 520)
+        } detail: {
+            SetlistBuilderView()
+                .toolbar {
+                    ToolbarItem {
+                        Button {
+                            showingInspector.toggle()
+                        } label: {
+                            Image(systemName: "info.circle")
+                        }
+                        .help("Track details")
+                    }
+                }
+        }
+        .inspector(isPresented: $showingInspector) {
+            TrackInspectorView(track: previewStore.selectedTrack)
+                .inspectorColumnWidth(min: 240, ideal: 280, max: 360)
         }
     }
 

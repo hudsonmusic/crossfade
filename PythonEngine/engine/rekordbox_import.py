@@ -40,8 +40,9 @@ import os
 import shutil
 import tempfile
 from pathlib import Path
-from typing import Callable, Iterable
+from typing import Callable
 
+from . import phrases as phrase_reader
 from .keys import parse_key_label
 
 _USB_DB_RELATIVE = os.path.join("PIONEER", "rekordbox", "exportLibrary.db")
@@ -85,6 +86,32 @@ def _parse_key(name) -> dict | None:
     return parse_key_label(name) if name else None
 
 
+def _attr(obj, name: str):
+    """A field that may not exist (pyrekordbox / export versions differ)
+    or may raise when its related row is missing."""
+    try:
+        value = getattr(obj, name, None)
+    except Exception:  # noqa: BLE001
+        return None
+    if isinstance(value, str):
+        value = value.strip()
+    return value or None
+
+
+def _add_phrases(track: dict, dat_path) -> dict:
+    """Adds Rekordbox's phrase analysis ("phraseMood", "phrases") if the
+    track has it. Read at import time (~6 ms/track) so phrases keep
+    working after the USB is unplugged. Never fails the import."""
+    if dat_path:
+        try:
+            result = phrase_reader.phrases_for(str(dat_path))
+        except Exception:  # noqa: BLE001 - a bad analysis file is just "no phrases"
+            result = None
+        if result:
+            track.update(result)
+    return track
+
+
 class _UsbLibrary:
     """A Rekordbox USB export (exportLibrary.db), read from a temp copy."""
 
@@ -102,6 +129,11 @@ class _UsbLibrary:
                 shutil.copy2(src, os.path.join(self._tmpdir, src.name))
         self.db = OneLibrary(os.path.join(self._tmpdir, db_file.name))
         self.artists = {a.artist_id: a.name for a in self.db.get_artist()}
+        # Loaded once: per-track relationship lookups cost ~1.4 s per
+        # 3,000 tracks (one SQL query each).
+        self.albums = {a.album_id: a.name for a in self.db.get_album()}
+        self.labels = {lb.label_id: lb.name for lb in self.db.get_label()}
+        self.images = {im.image_id: im.path for im in self.db.get_image()}
         self.keys = {k.key_id: k.name for k in self.db.get_key()}
 
     def close(self) -> None:
@@ -113,7 +145,7 @@ class _UsbLibrary:
     def _track(self, c) -> dict:
         # Paths in a USB export are relative to the drive root.
         rel = (c.path or "").lstrip("/")
-        return {
+        track = {
             "id": f"rb:{c.content_id}",
             "title": c.title or "Unknown",
             "artist": self.artists.get(c.artist_id_artist) or "Unknown",
@@ -123,7 +155,25 @@ class _UsbLibrary:
             "vibe": None,
             "source": "rekordbox",
             "duration_seconds": c.length,
+            "album": self.albums.get(c.album_id) or None,
+            "label": self.labels.get(c.label_id) or None,
+            "year": c.releaseYear or None,
+            "artwork_path": self._artwork(self.images.get(c.image_id)),
         }
+        anlz = (c.analysisDataFilePath or "").lstrip("/")
+        return _add_phrases(track, self.volume_root / anlz if anlz else None)
+
+    def _artwork(self, image_path: str | None) -> str | None:
+        """Rekordbox's own cover art on the USB (PIONEER/Artwork). The
+        240 px "_m" version when present, else the 80 px thumbnail.
+        Shown straight from the USB - never copied."""
+        if not image_path:
+            return None
+        # No exists() check (a USB round trip per track): Rekordbox writes
+        # both sizes, and the app falls back to the generated tile if the
+        # file can't be read.
+        small = self.volume_root / image_path.lstrip("/")
+        return str(small.with_name(small.stem + "_m" + small.suffix))
 
     def playlists(self) -> list[dict]:
         out = []
@@ -134,10 +184,10 @@ class _UsbLibrary:
             out.append({"id": str(pl.playlist_id), "name": pl.name or "Untitled", "track_count": count})
         return out
 
-    def all_tracks(self) -> list[dict]:
-        return [self._track(c) for c in self.db.get_content()]
+    def all_tracks(self) -> list:
+        return [lambda c=c: self._track(c) for c in self.db.get_content()]
 
-    def playlist_tracks(self, playlist_id: str) -> list[dict]:
+    def playlist_tracks(self, playlist_id: str) -> list:
         from pyrekordbox.onelibrary import models as m
 
         try:
@@ -152,7 +202,7 @@ class _UsbLibrary:
             .filter(m.PlaylistContent.playlist_id == pid)
             .order_by(m.PlaylistContent.sequenceNo)
         )
-        return [self._track(c) for c in rows]
+        return [lambda c=c: self._track(c) for c in rows]
 
 
 class _DesktopLibrary:
@@ -171,7 +221,7 @@ class _DesktopLibrary:
         self.db.close()
 
     def _track(self, c) -> dict:
-        return {
+        track = {
             "id": f"rb:{c.ID}",
             "title": c.Title or "Unknown",
             "artist": self.artists.get(c.ArtistID) or "Unknown",
@@ -181,7 +231,26 @@ class _DesktopLibrary:
             "vibe": None,
             "source": "rekordbox",
             "duration_seconds": c.Length,
+            "album": _attr(c, "AlbumName"),
+            "label": _attr(c, "LabelName"),
+            "year": _attr(c, "ReleaseYear") or None,
+            "artwork_path": self._artwork(_attr(c, "ImagePath")),
         }
+        try:
+            dat = self.db.get_anlz_path(c, "DAT")
+        except Exception:  # noqa: BLE001
+            dat = None
+        return _add_phrases(track, dat)
+
+    def _artwork(self, image_path: str | None) -> str | None:
+        """Desktop Rekordbox keeps artwork under its share directory."""
+        if not image_path:
+            return None
+        try:
+            small = Path(self.db.share_directory) / image_path.lstrip("/")
+        except Exception:  # noqa: BLE001
+            return None
+        return str(small.with_name(small.stem + "_m" + small.suffix))
 
     def playlists(self) -> list[dict]:
         out = []
@@ -195,15 +264,15 @@ class _DesktopLibrary:
             out.append({"id": str(pl.ID), "name": pl.Name or "Untitled", "track_count": count})
         return out
 
-    def all_tracks(self) -> list[dict]:
-        return [self._track(c) for c in self.db.get_content()]
+    def all_tracks(self) -> list:
+        return [lambda c=c: self._track(c) for c in self.db.get_content()]
 
-    def playlist_tracks(self, playlist_id: str) -> list[dict]:
+    def playlist_tracks(self, playlist_id: str) -> list:
         playlist = next((pl for pl in self.db.get_playlist() if str(pl.ID) == str(playlist_id)), None)
         if playlist is None:
             raise ValueError(f"no playlist with id {playlist_id!r}")
         # get_playlist_contents yields Content rows in playlist order.
-        return [self._track(getattr(e, "Content", e)) for e in self.db.get_playlist_contents(playlist)]
+        return [lambda e=e: self._track(getattr(e, "Content", e)) for e in self.db.get_playlist_contents(playlist)]
 
 
 def _open(database_path: str | None):
@@ -214,12 +283,18 @@ def _open(database_path: str | None):
     return _UsbLibrary(usbs[0]) if usbs else _DesktopLibrary(None)
 
 
-def _stream(tracks: Iterable[dict], on_track) -> list[dict]:
-    tracks = list(tracks)
-    total = len(tracks)
-    if on_track:
-        for i, t in enumerate(tracks):
-            on_track(i + 1, total, t)
+def _stream(builders: list, on_track) -> list[dict]:
+    """Builds each track (a zero-arg callable - see all_tracks) and
+    reports progress as it goes. Lazy on purpose: reading phrase data
+    makes each track take a few ms, and the UI should show the import
+    moving rather than sit at 0% until every track is built."""
+    total = len(builders)
+    tracks = []
+    for i, build in enumerate(builders):
+        track = build()
+        tracks.append(track)
+        if on_track:
+            on_track(i + 1, total, track)
     return tracks
 
 
