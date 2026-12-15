@@ -113,7 +113,12 @@ struct SetlistBuilderView: View {
                     Button("Duplicate Current") {
                         if let id = setlist.activeId { setlist.duplicateSetlist(id) }
                     }
+                    Divider()
+                    Button("Export Setlists to Rekordbox") {
+                        NotificationCenter.default.post(name: .exportRekordboxRequested, object: nil)
+                    }
                     if setlist.setlists.count > 1 {
+                        Divider()
                         Button("Delete Current", role: .destructive) {
                             if let id = setlist.activeId { setlist.deleteSetlist(id) }
                         }

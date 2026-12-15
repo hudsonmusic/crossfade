@@ -1,168 +1,264 @@
-"""Reads track metadata (and, where present, BPM/key) from a Rekordbox
-library, via `pyrekordbox`.
+"""Reads track metadata (BPM/key/title/artist/path) and playlists from a
+Rekordbox library, via `pyrekordbox` (>= 0.5).
 
-Preferred data source when available: Rekordbox's own BPM/key analysis
-is generally solid and it's what the tracks are already tagged with in
-your actual DJ software, so using it keeps Crossfade's data consistent
-with what you see in Rekordbox on the night.
+Two kinds of library are supported:
 
-pyrekordbox needs to decrypt Rekordbox's SQLite database (recent
-Rekordbox versions encrypt it); on first use it typically needs to find
-your Rekordbox installation to extract the decryption key. See
-https://pyrekordbox.readthedocs.io for current setup steps — this has
-changed across Rekordbox versions before and may again, so check
-pyrekordbox's supported-version list against your installed Rekordbox
-version if this import fails.
+1. **USB export** (preferred) - a drive exported from Rekordbox for
+   CDJs has `PIONEER/rekordbox/exportLibrary.db` (Rekordbox 6.8+/7
+   "OneLibrary" / Device Library Plus, SQLCipher with a fixed, publicly
+   known key that pyrekordbox supplies). Read with `pyrekordbox.OneLibrary`.
+   When no `database_path` is given, mounted volumes are scanned for one.
+2. **Desktop library** - the Rekordbox app's own `master.db` on this Mac,
+   read with `pyrekordbox.MasterDatabase`. Used only when no USB
+   export is found (or a non-USB `database_path` is given).
 
-PERFORMANCE: the original version of this file read `content.Artist.Name`
-per track. That `.Artist` access is a SQLAlchemy relationship, which
-lazy-loads by firing a separate SQL query *per track* the first time
-it's accessed - for a library of a few thousand tracks against an
-encrypted (SQLCipher) database on a USB drive, that's thousands of extra
-round-trips and easily explains an import taking the better part of an
-hour. Fixed by prefetching all artist names into a plain dict with one
-query up front, then doing a dict lookup per track instead (O(1), no
-SQL). Also switched to streaming progress via `on_track` instead of
-building the whole list silently before returning anything - even once
-fast, a few thousand tracks isn't instant, and the UI should show that
-it's actually moving instead of looking frozen the whole time.
+The original version only did (2), and passed a USB path straight to
+`Rekordbox6Database`, which can't read a USB export at all - so with a
+drive plugged in it silently listed the desktop library's playlists
+instead (often just the empty built-in "CUE Analysis Playlist").
+
+SAFETY: the USB database is copied (with its -wal/-shm journal files)
+to a temp dir and opened from there. Opening SQLite in place can write
+journal files to the drive, and a USB a DJ is about to play from on
+CDJs is not something to risk modifying.
+
+KEYS: Rekordbox's key ids are just row ids in its own key table (e.g.
+id 1 is "Cm" on a typical export), not a fixed musical numbering. The
+original hard-coded id -> pitch table assumed otherwise and mislabelled
+keys. Keys are now resolved through the database's key table by name
+("Cm", "F#m", "Bb", ...) and parsed with keys.parse_key_label.
+
+PERFORMANCE: artist and key names are prefetched into plain dicts with
+one query each up front, rather than lazy-loading a relationship per
+track (thousands of round-trips against an encrypted DB). Progress is
+streamed via `on_track` so the UI shows the import moving.
 """
 from __future__ import annotations
 
-from typing import Callable
+import glob
+import os
+import shutil
+import tempfile
+from pathlib import Path
+from typing import Callable, Iterable
 
-from .keys import to_camelot
+from .keys import parse_key_label
 
-# Rekordbox stores key as an internal id; this table maps those ids to
-# (pitch_class, is_major). Rekordbox's key ids follow the same 24-key
-# convention as most DJ software (open key / musical key numbering) —
-# VERIFY this table against a real database before trusting it; it's
-# filled in from public documentation, not yet confirmed against
-# pyrekordbox's actual `Key` table output.
-_REKORDBOX_KEY_ID_TO_PITCH_CLASS = {
-    1: (0, True), 2: (7, True), 3: (2, True), 4: (9, True),
-    5: (4, True), 6: (11, True), 7: (6, True), 8: (1, True),
-    9: (8, True), 10: (3, True), 11: (10, True), 12: (5, True),
-    13: (9, False), 14: (4, False), 15: (11, False), 16: (6, False),
-    17: (1, False), 18: (8, False), 19: (3, False), 20: (10, False),
-    21: (5, False), 22: (0, False), 23: (7, False), 24: (2, False),
-}
+_USB_DB_RELATIVE = os.path.join("PIONEER", "rekordbox", "exportLibrary.db")
 
 
-def _open_db(database_path: str | None = None):
-    from pyrekordbox import Rekordbox6Database
-
-    return Rekordbox6Database(db_dir=database_path) if database_path else Rekordbox6Database()
-
-
-def _prefetch_artist_names(db) -> dict:
-    # One query for all artist names, instead of one lazy-loaded query
-    # per track (see PERFORMANCE note above - this is the actual fix).
-    artist_names: dict = {}
-    try:
-        for artist in db.get_artist():
-            artist_names[artist.ID] = artist.Name
-    except Exception:
-        pass  # fall back to the slower per-row path below if this fails
-    return artist_names
+def find_usb_exports() -> list[Path]:
+    """Every mounted volume with a Rekordbox USB export, as paths to its
+    exportLibrary.db."""
+    return [Path(p) for p in sorted(glob.glob(os.path.join("/Volumes", "*", _USB_DB_RELATIVE)))]
 
 
-def _content_to_track(content, artist_names: dict) -> dict:
-    key_id = getattr(content, "KeyID", None)
-    key = None
-    if key_id in _REKORDBOX_KEY_ID_TO_PITCH_CLASS:
-        pitch_class, is_major = _REKORDBOX_KEY_ID_TO_PITCH_CLASS[key_id]
-        key = to_camelot(pitch_class, is_major)
+def _unreadable_volumes() -> list[str]:
+    """Mounted volumes we aren't allowed to look inside. glob() silently
+    skips these, so without this check a macOS privacy denial (Removable
+    Volumes access) looks exactly like "no USB plugged in"."""
+    names = []
+    for vol in sorted(glob.glob("/Volumes/*")):
+        if os.path.islink(vol):  # "Macintosh HD" -> /
+            continue
+        try:
+            os.listdir(vol)
+        except PermissionError:
+            names.append(os.path.basename(vol))
+        except OSError:
+            pass
+    return names
 
-    bpm_raw = getattr(content, "BPM", None)  # Rekordbox stores BPM * 100 as an int
-    bpm = (bpm_raw / 100.0) if bpm_raw else None
 
-    artist_id = getattr(content, "ArtistID", None)
-    artist_name = artist_names.get(artist_id) if artist_id is not None else None
-    if artist_name is None:
-        # Not covered by the bulk prefetch (e.g. artist_id missing from
-        # the artist table for some reason) - fall back to the slow
-        # lazy-loaded path rather than silently guessing "Unknown".
-        artist_name = content.Artist.Name if getattr(content, "Artist", None) else "Unknown"
+def _usb_db_for(path: str) -> Path | None:
+    """If `path` points at a USB export (the drive root, its
+    PIONEER/rekordbox folder, or exportLibrary.db itself), returns the
+    exportLibrary.db path; otherwise None."""
+    p = Path(path)
+    for candidate in (p, p / "exportLibrary.db", p / _USB_DB_RELATIVE):
+        if candidate.name == "exportLibrary.db" and candidate.is_file():
+            return candidate
+    return None
 
-    return {
-        "id": f"rb:{content.ID}",
-        "title": content.Title or "Unknown",
-        "artist": artist_name or "Unknown",
-        "file_path": content.FolderPath or "",
-        "bpm": bpm,
-        "key": key,
-        "vibe": None,
-        "source": "rekordbox",
-        "duration_seconds": getattr(content, "Length", None),
-    }
+
+def _parse_key(name) -> dict | None:
+    return parse_key_label(name) if name else None
+
+
+class _UsbLibrary:
+    """A Rekordbox USB export (exportLibrary.db), read from a temp copy."""
+
+    def __init__(self, db_file: Path):
+        from pyrekordbox import OneLibrary
+
+        # .../<volume>/PIONEER/rekordbox/exportLibrary.db -> <volume>
+        self.volume_root = db_file.parent.parent.parent
+        self.label = self.volume_root.name
+        self.kind = "usb"
+        self._tmpdir = tempfile.mkdtemp(prefix="crossfade-rb-")
+        for suffix in ("", "-wal", "-shm"):
+            src = Path(str(db_file) + suffix)
+            if src.exists():
+                shutil.copy2(src, os.path.join(self._tmpdir, src.name))
+        self.db = OneLibrary(os.path.join(self._tmpdir, db_file.name))
+        self.artists = {a.artist_id: a.name for a in self.db.get_artist()}
+        self.keys = {k.key_id: k.name for k in self.db.get_key()}
+
+    def close(self) -> None:
+        try:
+            self.db.close()
+        finally:
+            shutil.rmtree(self._tmpdir, ignore_errors=True)
+
+    def _track(self, c) -> dict:
+        # Paths in a USB export are relative to the drive root.
+        rel = (c.path or "").lstrip("/")
+        return {
+            "id": f"rb:{c.content_id}",
+            "title": c.title or "Unknown",
+            "artist": self.artists.get(c.artist_id_artist) or "Unknown",
+            "file_path": str(self.volume_root / rel) if rel else "",
+            "bpm": (c.bpmx100 / 100.0) if c.bpmx100 else None,
+            "key": _parse_key(self.keys.get(c.key_id)),
+            "vibe": None,
+            "source": "rekordbox",
+            "duration_seconds": c.length,
+        }
+
+    def playlists(self) -> list[dict]:
+        out = []
+        for pl in sorted(self.db.get_playlist(), key=lambda p: p.sequenceNo or 0):
+            if pl.attribute == 1:  # folder - nothing to import directly
+                continue
+            count = self.db.get_playlist_content(playlist_id=pl.playlist_id).count()
+            out.append({"id": str(pl.playlist_id), "name": pl.name or "Untitled", "track_count": count})
+        return out
+
+    def all_tracks(self) -> list[dict]:
+        return [self._track(c) for c in self.db.get_content()]
+
+    def playlist_tracks(self, playlist_id: str) -> list[dict]:
+        from pyrekordbox.onelibrary import models as m
+
+        try:
+            pid = int(playlist_id)
+        except ValueError:
+            raise ValueError(f"no playlist with id {playlist_id!r}") from None
+        if self.db.get_playlist(playlist_id=pid) is None:
+            raise ValueError(f"no playlist with id {playlist_id!r}")
+        rows = (
+            self.db.query(m.Content)
+            .join(m.PlaylistContent, m.PlaylistContent.content_id == m.Content.content_id)
+            .filter(m.PlaylistContent.playlist_id == pid)
+            .order_by(m.PlaylistContent.sequenceNo)
+        )
+        return [self._track(c) for c in rows]
+
+
+class _DesktopLibrary:
+    """The Rekordbox app's own master.db on this Mac."""
+
+    def __init__(self, db_dir: str | None):
+        from pyrekordbox import MasterDatabase
+
+        self.label = "Rekordbox on this Mac"
+        self.kind = "desktop"
+        self.db = MasterDatabase(db_dir=db_dir) if db_dir else MasterDatabase()
+        self.artists = {a.ID: a.Name for a in self.db.get_artist()}
+        self.keys = {k.ID: k.ScaleName for k in self.db.get_key()}
+
+    def close(self) -> None:
+        self.db.close()
+
+    def _track(self, c) -> dict:
+        return {
+            "id": f"rb:{c.ID}",
+            "title": c.Title or "Unknown",
+            "artist": self.artists.get(c.ArtistID) or "Unknown",
+            "file_path": c.FolderPath or "",
+            "bpm": (c.BPM / 100.0) if c.BPM else None,
+            "key": _parse_key(self.keys.get(c.KeyID)),
+            "vibe": None,
+            "source": "rekordbox",
+            "duration_seconds": c.Length,
+        }
+
+    def playlists(self) -> list[dict]:
+        out = []
+        for pl in self.db.get_playlist():
+            if pl.Attribute == 1:  # folder
+                continue
+            try:
+                count = len(list(self.db.get_playlist_contents(pl)))
+            except Exception:
+                count = None
+            out.append({"id": str(pl.ID), "name": pl.Name or "Untitled", "track_count": count})
+        return out
+
+    def all_tracks(self) -> list[dict]:
+        return [self._track(c) for c in self.db.get_content()]
+
+    def playlist_tracks(self, playlist_id: str) -> list[dict]:
+        playlist = next((pl for pl in self.db.get_playlist() if str(pl.ID) == str(playlist_id)), None)
+        if playlist is None:
+            raise ValueError(f"no playlist with id {playlist_id!r}")
+        # get_playlist_contents yields Content rows in playlist order.
+        return [self._track(getattr(e, "Content", e)) for e in self.db.get_playlist_contents(playlist)]
+
+
+def _open(database_path: str | None):
+    if database_path:
+        usb = _usb_db_for(database_path)
+        return _UsbLibrary(usb) if usb else _DesktopLibrary(database_path)
+    usbs = find_usb_exports()
+    return _UsbLibrary(usbs[0]) if usbs else _DesktopLibrary(None)
+
+
+def _stream(tracks: Iterable[dict], on_track) -> list[dict]:
+    tracks = list(tracks)
+    total = len(tracks)
+    if on_track:
+        for i, t in enumerate(tracks):
+            on_track(i + 1, total, t)
+    return tracks
 
 
 def import_library(
     database_path: str | None = None,
     on_track: Callable[[int, int, dict], None] | None = None,
 ) -> list[dict]:
-    """Returns a list of track dicts shaped like the `Track` Swift model
-    (see CrossFade/Models/Track.swift): id, title, artist, file_path,
-    bpm, key, source, duration_seconds. `vibe` is intentionally omitted -
-    Rekordbox doesn't know about it, so the caller (cli.py) should run
-    vibe.py on these files separately (can be done lazily, only for
-    tracks the user actually adds to a setlist, to avoid re-analyzing an
-    entire USB drive up front).
-
-    `on_track(index, total, track_dict)`, if given, is called as each
-    track is read (1-indexed `index`) so the caller can report real
-    progress instead of blocking silently until the whole library loads.
+    """Every track in the library, shaped like the `Track` Swift model
+    (id, title, artist, file_path, bpm, key, source, duration_seconds).
+    `vibe` is left None - Rekordbox doesn't know about it; cli.py can
+    analyze it lazily. `on_track(index, total, track)` reports progress.
     """
-    db = _open_db(database_path)
-    artist_names = _prefetch_artist_names(db)
-
-    contents = list(db.get_content())
-    total = len(contents)
-
-    tracks = []
-    for i, content in enumerate(contents):
-        track = _content_to_track(content, artist_names)
-        tracks.append(track)
-        if on_track:
-            on_track(i + 1, total, track)
-
-    return tracks
+    lib = _open(database_path)
+    try:
+        return _stream(lib.all_tracks(), on_track)
+    finally:
+        lib.close()
 
 
-def list_playlists(database_path: str | None = None) -> list[dict]:
-    """Returns [{"id": str, "name": str, "track_count": int | None}, ...]
-    for every real playlist on the connected USB/Rekordbox library
-    (playlist *folders* are skipped - only importable track lists are
-    listed). Lets the user pick a specific gig/prepared playlist to
-    import instead of the whole collection.
-
-    NOTE: pyrekordbox's exact attribute names for distinguishing a
-    folder from a playlist, and for reading a playlist's contents, have
-    not been verified against a real Rekordbox database from this
-    environment (same caveat as _REKORDBOX_KEY_ID_TO_PITCH_CLASS above) -
-    if this errors, the traceback printed to stderr will show exactly
-    which attribute/call didn't match your pyrekordbox version.
-    """
-    db = _open_db(database_path)
-    playlists = []
-    for pl in db.get_playlist():
-        # Rekordbox represents playlist folders as rows in the same
-        # table; `Attribute == 1` (or an `is_folder` property on newer
-        # pyrekordbox versions) marks a folder rather than a real
-        # playlist - skip those, there's nothing to import from them
-        # directly.
-        is_folder = getattr(pl, "is_folder", None)
-        if is_folder is None:
-            is_folder = getattr(pl, "Attribute", 0) == 1
-        if is_folder:
-            continue
-        try:
-            track_count = len(list(db.get_playlist_contents(pl)))
-        except Exception:
-            track_count = None
-        playlists.append({"id": str(pl.ID), "name": pl.Name or "Untitled", "track_count": track_count})
-    return playlists
+def list_playlists(database_path: str | None = None) -> dict:
+    """{"playlists": [{"id", "name", "track_count"}, ...], "source":
+    {"kind": "usb" | "desktop", "name": str}} - every real playlist
+    (folders skipped) in Rekordbox's own display order, plus which
+    library they came from, so the UI can say "no USB found" instead of
+    silently showing the desktop library's playlists."""
+    lib = _open(database_path)
+    try:
+        source = {"kind": lib.kind, "name": lib.label}
+        if lib.kind == "desktop" and not database_path:
+            blocked = _unreadable_volumes()
+            source["hint"] = (
+                f"Crossfade isn't allowed to read {', '.join(blocked)}. Allow it in System Settings → "
+                "Privacy & Security → Files and Folders (Removable Volumes), then try again."
+                if blocked
+                else "No Rekordbox USB found. Plug in (or remount) your USB, then try again."
+            )
+        return {"playlists": lib.playlists(), "source": source}
+    finally:
+        lib.close()
 
 
 def import_playlist(
@@ -170,29 +266,10 @@ def import_playlist(
     database_path: str | None = None,
     on_track: Callable[[int, int, dict], None] | None = None,
 ) -> list[dict]:
-    """Same shape as import_library, but only the tracks in one specific
-    playlist, in that playlist's own order (so an already-ordered gig
-    playlist from Rekordbox comes in ready to go, not alphabetized).
-    """
-    db = _open_db(database_path)
-    artist_names = _prefetch_artist_names(db)
-
-    playlist = next((pl for pl in db.get_playlist() if str(pl.ID) == str(playlist_id)), None)
-    if playlist is None:
-        raise ValueError(f"no playlist with id {playlist_id!r}")
-
-    contents = list(db.get_playlist_contents(playlist))
-    total = len(contents)
-
-    tracks = []
-    for i, entry in enumerate(contents):
-        # get_playlist_contents may return playlist-membership rows
-        # (with a .Content relationship) rather than Content rows
-        # directly, depending on pyrekordbox version - handle both.
-        content = getattr(entry, "Content", entry)
-        track = _content_to_track(content, artist_names)
-        tracks.append(track)
-        if on_track:
-            on_track(i + 1, total, track)
-
-    return tracks
+    """Same shape as import_library, but only one playlist's tracks, in
+    that playlist's order."""
+    lib = _open(database_path)
+    try:
+        return _stream(lib.playlist_tracks(playlist_id), on_track)
+    finally:
+        lib.close()

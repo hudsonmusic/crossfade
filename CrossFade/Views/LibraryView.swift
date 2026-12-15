@@ -13,6 +13,7 @@ struct LibraryView: View {
     @State private var isLoadingOpeners = false
     @State private var showOpeners = true
     @State private var compatibleOnly = false
+    @State private var confirmingClear = false
 
     enum SortField: String, CaseIterable, Identifiable {
         case title = "Title", bpm = "BPM", key = "Key", energy = "Energy"
@@ -88,6 +89,30 @@ struct LibraryView: View {
                 ImportProgressView(progress: library.importProgress)
                     .padding(.horizontal, 10)
                     .padding(.bottom, 8)
+            } else if library.isAnalyzing {
+                HStack(alignment: .top) {
+                    ImportProgressView(progress: library.analysisProgress.map {
+                        EngineProgress(current: $0.current, total: $0.total, label: "Analyzing vibe - \($0.label)")
+                    })
+                    Button("Stop") { library.cancelVibeAnalysis() }
+                        .controlSize(.small)
+                        .help("Stops right away; tracks already analyzed are kept")
+                }
+                .padding(.horizontal, 10)
+                .padding(.bottom, 8)
+            } else if !library.tracksNeedingAnalysis.isEmpty {
+                let count = library.tracksNeedingAnalysis.count
+                HStack {
+                    Label("\(count) track\(count == 1 ? "" : "s") need vibe analysis", systemImage: "waveform.badge.exclamationmark")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                    Spacer()
+                    Button("Analyze") { library.startVibeAnalysis() }
+                        .controlSize(.small)
+                        .help("Measures energy, percussiveness, density and brightness - used by Good Openers, Energy sort and Auto-Sequence")
+                }
+                .padding(.horizontal, 10)
+                .padding(.bottom, 8)
             }
 
             if showOpeners && filterText.isEmpty && !library.tracks.isEmpty {
@@ -157,9 +182,34 @@ struct LibraryView: View {
                     Text("or drag audio files in from Finder")
                 }
             }
+            ToolbarItem {
+                Button(role: .destructive) {
+                    confirmingClear = true
+                } label: {
+                    Label("Clear Library", systemImage: "trash")
+                }
+                .help("Remove all songs from the library")
+                .disabled(library.tracks.isEmpty || library.isImporting)
+            }
+        }
+        .confirmationDialog(
+            "Remove all \(library.tracks.count) songs from the library?",
+            isPresented: $confirmingClear
+        ) {
+            Button("Clear Library", role: .destructive) {
+                library.clearLibrary()
+                openerSuggestions = []
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Your audio files and saved setlists aren't affected. You can re-import songs at any time.")
         }
         .task(id: library.tracks.count) {
             if openerSuggestions.isEmpty { await loadOpeners() }
+        }
+        .onChange(of: library.isAnalyzing) { _, analyzing in
+            // Openers depend on vibe data, so refresh once a run finishes.
+            if !analyzing { Task { await loadOpeners() } }
         }
     }
 
@@ -277,7 +327,7 @@ struct LibraryRow: View {
             if !track.isAnalyzed {
                 Image(systemName: "waveform.badge.exclamationmark")
                     .foregroundStyle(.orange)
-                    .help("Not yet analyzed")
+                    .help("Not analyzed yet (no vibe data) - use Analyze above the list")
             }
         }
         .frame(height: 36)

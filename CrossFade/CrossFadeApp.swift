@@ -35,6 +35,11 @@ struct CrossfadeApp: App {
                     NotificationCenter.default.post(name: .exportSetlistRequested, object: nil)
                 }
                 .keyboardShortcut("e", modifiers: [.command])
+
+                Button("Export Setlists to Rekordbox") {
+                    NotificationCenter.default.post(name: .exportRekordboxRequested, object: nil)
+                }
+                .keyboardShortcut("e", modifiers: [.command, .shift])
             }
         }
     }
@@ -44,4 +49,5 @@ extension Notification.Name {
     static let importFolderRequested = Notification.Name("importFolderRequested")
     static let importRekordboxRequested = Notification.Name("importRekordboxRequested")
     static let exportSetlistRequested = Notification.Name("exportSetlistRequested")
+    static let exportRekordboxRequested = Notification.Name("exportRekordboxRequested")
 }

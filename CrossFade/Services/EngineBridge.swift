@@ -82,10 +82,15 @@ enum EngineBridge {
 
     private static func resolveInvocation() -> Invocation? {
         // 1. Bundled binary, wherever Xcode put it in the built app.
+        // Xcode's synced group flattens the source tree's PythonEngine/
+        // folder, so it lands at Resources/crossfade-engine; the nested
+        // path is kept in case the project is ever set to preserve folders.
         if let resourceURL = Bundle.main.resourceURL {
-            let bundled = resourceURL.appendingPathComponent("PythonEngine/crossfade-engine")
-            if FileManager.default.isExecutableFile(atPath: bundled.path) {
-                return .bundledBinary(bundled)
+            for relative in ["crossfade-engine", "PythonEngine/crossfade-engine"] {
+                let bundled = resourceURL.appendingPathComponent(relative)
+                if FileManager.default.isExecutableFile(atPath: bundled.path) {
+                    return .bundledBinary(bundled)
+                }
             }
         }
 
@@ -115,9 +120,14 @@ enum EngineBridge {
     /// doesn't tie up whatever actor called us (LibraryStore is
     /// @MainActor - without this, analyzing a folder would freeze the UI
     /// for the entire duration of the Python engine run).
+    ///
+    /// `onLine` receives every other stderr line as it arrives (used for
+    /// streamed per-item results, e.g. "VIBE {...}"). Cancelling the
+    /// calling Task terminates the engine process.
     static func run<Response: Decodable>(
         command: [String: Any],
-        onProgress: (@Sendable (EngineProgress) -> Void)? = nil
+        onProgress: (@Sendable (EngineProgress) -> Void)? = nil,
+        onLine: (@Sendable (String) -> Void)? = nil
     ) async throws -> Response {
         // Serialize on the caller's side: [String: Any] isn't Sendable, so
         // we can't capture it directly in the closure below. Data is
@@ -132,21 +142,56 @@ enum EngineBridge {
         // actually freezing the UI, even though this looked "async."
         // DispatchQueue.global is a real, separate OS thread pool with no
         // such shared-starvation risk, so bridge to it explicitly instead.
-        return try await withCheckedThrowingContinuation { continuation in
-            DispatchQueue.global(qos: .userInitiated).async {
-                do {
-                    let result: Response = try runBlocking(payload: payload, onProgress: onProgress)
-                    continuation.resume(returning: result)
-                } catch {
-                    continuation.resume(throwing: error)
+        let handle = ProcessHandle()
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                DispatchQueue.global(qos: .userInitiated).async {
+                    do {
+                        let result: Response = try runBlocking(
+                            payload: payload, handle: handle, onProgress: onProgress, onLine: onLine
+                        )
+                        continuation.resume(returning: result)
+                    } catch {
+                        continuation.resume(throwing: error)
+                    }
                 }
             }
+        } onCancel: {
+            handle.terminate()
+        }
+    }
+
+    /// Lets a Task cancellation (any thread) terminate the engine process,
+    /// including one that hasn't been launched yet when cancel arrives.
+    private final class ProcessHandle: @unchecked Sendable {
+        private let lock = NSLock()
+        private var process: Process?
+        private var cancelled = false
+
+        /// Registers the launched process; returns false if already cancelled.
+        func attach(_ process: Process) -> Bool {
+            lock.lock(); defer { lock.unlock() }
+            self.process = process
+            return !cancelled
+        }
+
+        func terminate() {
+            lock.lock(); defer { lock.unlock() }
+            cancelled = true
+            if let process, process.isRunning { process.terminate() }
+        }
+
+        var isCancelled: Bool {
+            lock.lock(); defer { lock.unlock() }
+            return cancelled
         }
     }
 
     private static func runBlocking<Response: Decodable>(
         payload: Data,
-        onProgress: (@Sendable (EngineProgress) -> Void)?
+        handle: ProcessHandle,
+        onProgress: (@Sendable (EngineProgress) -> Void)?,
+        onLine: (@Sendable (String) -> Void)?
     ) throws -> Response {
         guard let invocation = resolveInvocation() else {
             throw EngineError.engineNotFound
@@ -171,6 +216,9 @@ enum EngineBridge {
         process.standardError = stderr
 
         try process.run()
+        if !handle.attach(process) {
+            process.terminate()
+        }
 
         stdin.fileHandleForWriting.write(payload)
         stdin.fileHandleForWriting.closeFile()
@@ -199,9 +247,12 @@ enum EngineBridge {
                 while let newlineIndex = buffer.firstIndex(of: 0x0A) {
                     let lineData = buffer[buffer.startIndex..<newlineIndex]
                     buffer.removeSubrange(buffer.startIndex...newlineIndex)
-                    if let line = String(data: lineData, encoding: .utf8),
-                       let progress = EngineProgress.parse(line) {
-                        onProgress?(progress)
+                    if let line = String(data: lineData, encoding: .utf8) {
+                        if let progress = EngineProgress.parse(line) {
+                            onProgress?(progress)
+                        } else {
+                            onLine?(line)
+                        }
                     }
                 }
             }
@@ -211,6 +262,7 @@ enum EngineBridge {
 
         process.waitUntilExit()
 
+        if handle.isCancelled { throw CancellationError() }
         guard process.terminationStatus == 0 else {
             let message = String(data: errData, encoding: .utf8) ?? "unknown error"
             throw EngineError.processFailed(message)

@@ -20,8 +20,9 @@ essentia-tensorflow>=2.1b6.dev1110
 # Reads embedded ID3/tag metadata (title/artist/BPM/key) from audio files
 mutagen>=1.47
 
-# Rekordbox library import (reads the Rekordbox 6/7 master.db)
-pyrekordbox>=0.3
+# Rekordbox library import: USB exports (exportLibrary.db, via
+# pyrekordbox.OneLibrary - new in 0.5) and the desktop master.db
+pyrekordbox>=0.5
 
 # Sequencing (graph construction / nearest-neighbor + 2-opt helpers)
 networkx>=3.2

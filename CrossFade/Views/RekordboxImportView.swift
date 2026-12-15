@@ -8,13 +8,40 @@ struct RekordboxImportView: View {
     @Environment(\.dismiss) private var dismiss
 
     @State private var playlists: [RekordboxPlaylist] = []
+    @State private var source: RekordboxSource?
     @State private var isLoading = true
     @State private var loadError: String?
     @State private var selection: String? // nil = whole library
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("Import from Rekordbox").font(.headline)
+            HStack {
+                Text("Import from Rekordbox").font(.headline)
+                Spacer()
+                Button {
+                    Task { await load() }
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                }
+                .buttonStyle(.borderless)
+                .disabled(isLoading)
+                .help("Look for a USB again")
+            }
+
+            if let source, !isLoading {
+                Label(
+                    source.kind == "usb" ? "USB: \(source.name)" : source.name,
+                    systemImage: source.kind == "usb" ? "externaldrive.fill" : "desktopcomputer"
+                )
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                if let hint = source.hint {
+                    Text(hint)
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
 
             if isLoading {
                 HStack {
@@ -66,13 +93,20 @@ struct RekordboxImportView: View {
         }
         .padding(20)
         .frame(width: 420)
-        .task {
-            playlists = await library.listRekordboxPlaylists()
-            if playlists.isEmpty && library.lastError != nil {
-                loadError = library.lastError
-                library.lastError = nil
-            }
-            isLoading = false
+        .task { await load() }
+    }
+
+    private func load() async {
+        isLoading = true
+        loadError = nil
+        selection = nil
+        let response = await library.listRekordboxPlaylists()
+        playlists = response?.playlists ?? []
+        source = response?.source
+        if response == nil, library.lastError != nil {
+            loadError = library.lastError
+            library.lastError = nil
         }
+        isLoading = false
     }
 }

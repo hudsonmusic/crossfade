@@ -27,9 +27,22 @@ Commands:
       current_track_id. With no current_track_id, falls back to opener
       suggestions (an empty setlist has no "next" to follow).
 
+  {"action": "analyze_vibe", "tracks": [{"id": ..., "filePath": ...}, ...]}
+      -> {"analyzed": int, "failed": int}
+      Vibe only (BPM/key already known, e.g. Rekordbox imports), in
+      parallel. Per-track results stream on stderr as they finish:
+      'VIBE {"id", "vibe"}' / 'VIBE_FAILED {"id", "reason"}'. Also
+      updates the track cache used for sequencing.
+
   {"action": "import_rekordbox", "database_path": "<path>" (optional)}
       -> {"tracks": [Track, ...]}  (Track.vibe is null here; vibe is
          computed lazily elsewhere once a track is actually used)
+
+  {"action": "export_rekordbox_xml", "output_path": "<path>",
+   "setlists": [{"name": ..., "tracks": [{"title", "artist", "filePath",
+                 "bpm", "durationSeconds"}, ...]}, ...]}
+      -> {"outputPath", "playlistCount", "trackCount", "matchedCount",
+          "newTrackTitles", "missingTitles"}  (see rekordbox_export.py)
 
   {"action": "sequence", "track_ids": [...], "pinned": {"<id>": <index>}}
       -> {"ordered_track_ids": [...]}
@@ -44,7 +57,7 @@ import json
 import sys
 from pathlib import Path
 
-from . import analysis, genre, metadata, rekordbox_import, sequencer, vibe
+from . import analysis, genre, metadata, rekordbox_export, rekordbox_import, sequencer, vibe
 
 AUDIO_EXTENSIONS = {".mp3", ".wav", ".aiff", ".aif", ".flac", ".m4a"}
 _TRACK_CACHE_PATH = Path.home() / "Library" / "Application Support" / "Crossfade" / "track_cache.json"
@@ -128,6 +141,92 @@ def handle_analyze(command: dict) -> dict:
     return {"tracks": tracks}
 
 
+def _emit_line(tag: str, payload: dict) -> None:
+    """A streamed result line on stderr (like PROGRESS), read as it
+    arrives by EngineBridge.swift's onLine callback."""
+    print(f"{tag} {json.dumps(payload)}", file=sys.stderr, flush=True)
+
+
+def handle_analyze_vibe(command: dict) -> dict:
+    """Vibe analysis for tracks that already have BPM/key (e.g. Rekordbox
+    imports) but no vibe, in parallel across CPU cores.
+
+    The whole library is handled in ONE engine run, with each result
+    streamed back as it finishes (a "VIBE {...}" or "VIBE_FAILED {...}"
+    line on stderr) so the app can save progress as it goes. That
+    replaced batches of 96 tracks per engine launch: once per-track
+    analysis got fast (~0.3s), launching the bundled engine and spawning
+    its worker processes for every batch cost more than the analysis.
+
+    Cancelling = the app terminating this process (SIGTERM): worker
+    processes are stopped with it, and results so far are already saved
+    (app-side, and in the track cache here).
+    """
+    import multiprocessing
+    import os
+    import signal
+    from concurrent.futures import ProcessPoolExecutor, as_completed
+
+    requested = [t for t in command.get("tracks", []) if t.get("filePath")]
+    total = len(requested)
+    analyzed = failed = 0
+    unsaved: dict = {}
+
+    def save_to_cache() -> None:
+        if not unsaved:
+            return
+        cache = _load_cache()
+        for track_id, v in unsaved.items():
+            if track_id in cache:
+                cache[track_id]["vibe"] = v
+        _save_cache(cache)
+        unsaved.clear()
+
+    def on_terminate(signum, frame):  # noqa: ARG001
+        for child in multiprocessing.active_children():
+            child.terminate()
+        save_to_cache()
+        os._exit(128 + signum)
+
+    signal.signal(signal.SIGTERM, on_terminate)
+
+    present, ids_by_path = [], {}
+    for t in requested:
+        path = t["filePath"]
+        if os.path.exists(path):
+            if path not in ids_by_path:
+                present.append(path)
+            ids_by_path.setdefault(path, []).append(t["id"])
+        else:
+            failed += 1
+            _emit_line("VIBE_FAILED", {"id": t["id"], "reason": "file not found"})
+
+    done = failed
+    _emit_progress(done, total, "analyzing vibe")
+    if present:
+        workers = max(1, min(len(present), (os.cpu_count() or 2) - 1, 8))
+        ctx = multiprocessing.get_context("spawn")
+        with ProcessPoolExecutor(max_workers=workers, mp_context=ctx) as pool:
+            futures = [pool.submit(vibe.extract_vibe_safe, p) for p in present]
+            for future in as_completed(futures):
+                path, result, error = future.result()
+                for track_id in ids_by_path[path]:
+                    if result is not None:
+                        analyzed += 1
+                        unsaved[track_id] = result
+                        _emit_line("VIBE", {"id": track_id, "vibe": result})
+                    else:
+                        failed += 1
+                        _emit_line("VIBE_FAILED", {"id": track_id, "reason": error or "analysis failed"})
+                done += len(ids_by_path[path])
+                _emit_progress(done, total, Path(path).name)
+                if len(unsaved) >= 200:
+                    save_to_cache()
+
+    save_to_cache()
+    return {"analyzed": analyzed, "failed": failed}
+
+
 def handle_import_rekordbox(command: dict) -> dict:
     _emit_progress(0, 1, "connecting to Rekordbox library")
     database_path = command.get("database_path")
@@ -172,8 +271,27 @@ def handle_import_rekordbox(command: dict) -> dict:
 
 def handle_list_rekordbox_playlists(command: dict) -> dict:
     database_path = command.get("database_path")
-    playlists = rekordbox_import.list_playlists(database_path)
-    return {"playlists": playlists}
+    return rekordbox_import.list_playlists(database_path)
+
+
+def handle_export_rekordbox_xml(command: dict) -> dict:
+    setlists = [
+        {
+            "name": s.get("name"),
+            "tracks": [
+                {
+                    "title": t.get("title"),
+                    "artist": t.get("artist"),
+                    "file_path": t.get("filePath"),
+                    "bpm": t.get("bpm"),
+                    "duration_seconds": t.get("durationSeconds"),
+                }
+                for t in s.get("tracks", [])
+            ],
+        }
+        for s in command.get("setlists", [])
+    ]
+    return rekordbox_export.export_xml(setlists, command["output_path"])
 
 
 def handle_sequence(command: dict) -> dict:
@@ -210,8 +328,10 @@ def handle_suggest_next(command: dict) -> dict:
 
 _HANDLERS = {
     "analyze": handle_analyze,
+    "analyze_vibe": handle_analyze_vibe,
     "import_rekordbox": handle_import_rekordbox,
     "list_rekordbox_playlists": handle_list_rekordbox_playlists,
+    "export_rekordbox_xml": handle_export_rekordbox_xml,
     "sequence": handle_sequence,
     "suggest_openers": handle_suggest_openers,
     "suggest_next": handle_suggest_next,

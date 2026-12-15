@@ -8,6 +8,8 @@ struct ContentView: View {
     @EnvironmentObject var previewStore: PreviewStore
     @State private var showingRekordboxImport = false
     @State private var showingInspector = false
+    @State private var rekordboxExport: RekordboxExportResult?
+    @State private var isExportingRekordbox = false
 
     var body: some View {
         NavigationSplitView {
@@ -42,6 +44,21 @@ struct ContentView: View {
         .onReceive(NotificationCenter.default.publisher(for: .exportSetlistRequested)) { _ in
             presentExportPanel()
         }
+        .onReceive(NotificationCenter.default.publisher(for: .exportRekordboxRequested)) { _ in
+            Task { await exportToRekordbox() }
+        }
+        .alert(
+            "Exported to Rekordbox",
+            isPresented: Binding(get: { rekordboxExport != nil }, set: { if !$0 { rekordboxExport = nil } }),
+            presenting: rekordboxExport
+        ) { result in
+            Button("Show in Finder") {
+                NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: result.outputPath)])
+            }
+            Button("OK", role: .cancel) {}
+        } message: { result in
+            Text(Self.exportSummary(result))
+        }
         .sheet(isPresented: $showingRekordboxImport) {
             RekordboxImportView()
         }
@@ -60,6 +77,41 @@ struct ContentView: View {
         if panel.runModal() == .OK, let url = panel.url {
             Task { await library.importFolder(url.path) }
         }
+    }
+
+    private func exportToRekordbox() async {
+        guard !isExportingRekordbox else { return }
+        guard setlist.setlists.contains(where: { !$0.entries.isEmpty }) else {
+            library.lastError = "All your setlists are empty - nothing to export."
+            return
+        }
+        isExportingRekordbox = true
+        defer { isExportingRekordbox = false }
+        do {
+            rekordboxExport = try await RekordboxExporter.export(setlist.setlists)
+        } catch {
+            library.lastError = "Couldn't export to Rekordbox: \(error.localizedDescription)"
+        }
+    }
+
+    private static func exportSummary(_ r: RekordboxExportResult) -> String {
+        var lines = ["\(r.playlistCount) setlist\(r.playlistCount == 1 ? "" : "s") (\(r.trackCount) tracks) saved to \(r.outputPath)."]
+        if r.matchedCount > 0 {
+            lines.append("\(r.matchedCount) tracks link to your existing Rekordbox collection.")
+        }
+        if !r.newTrackTitles.isEmpty {
+            lines.append("\(r.newTrackTitles.count) aren't in your collection yet and will be added when you import.")
+        }
+        if !r.missingTitles.isEmpty {
+            let sample = r.missingTitles.prefix(3).joined(separator: ", ")
+            lines.append("⚠️ \(r.missingTitles.count) have no file (is the USB plugged in?): \(sample)\(r.missingTitles.count > 3 ? "…" : "")")
+        }
+        lines.append("""
+
+        To import in Rekordbox (first time only): Preferences → Advanced → Database → rekordbox xml → Imported Library, choose this file, then tick "rekordbox xml" under Preferences → View → Layout.
+        Then in the sidebar, open rekordbox xml → Playlists → Crossfade, right-click a setlist → Import Playlist.
+        """)
+        return lines.joined(separator: "\n")
     }
 
     private func presentExportPanel() {
