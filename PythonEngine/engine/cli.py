@@ -580,7 +580,9 @@ def handle_suggest_next(command: dict) -> dict:
         allowed = set(command["track_ids"])
         tracks = [t for t in tracks if t["id"] in allowed]
     limit = command.get("limit", 5)
-    return {"suggestions": sequencer.suggest_next(tracks, current, limit=limit)}
+    return {"suggestions": sequencer.suggest_next(
+        tracks, current, limit=limit,
+        shuffle=bool(command.get("shuffle")), exclude=set(command.get("exclude_ids") or []))}
 
 
 _HANDLERS = {

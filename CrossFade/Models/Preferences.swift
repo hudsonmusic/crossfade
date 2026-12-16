@@ -24,6 +24,8 @@ nonisolated enum Prefs {
     // Mixing
     static let minBlendBars = "pref.minBlendBars"              // Int, 4
     static let showMixPlans = "pref.showMixPlans"              // Bool, true
+    static let suggestKeyMatch = "pref.suggestKeyMatch"        // Bool, false
+    static let suggestBpmMatch = "pref.suggestBpmMatch"        // Bool, false
     // Appearance
     static let accent = "pref.accent"                          // AccentChoice, .violet
     // Updates

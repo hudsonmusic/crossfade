@@ -1,3 +1,4 @@
+import AppKit
 import Combine
 import Foundation
 
@@ -120,7 +121,10 @@ final class LibraryStore: ObservableObject {
     // Persisted so the library survives a quit/relaunch - re-analyzing a
     // whole USB drive every time you open the app is a non-starter.
     @Published var tracks: [Track] = [] {
-        didSet { Persistence.save(tracks, to: Persistence.libraryFile) }
+        didSet {
+            Persistence.save(tracks, to: Persistence.libraryFile)
+            statusCache = nil
+        }
     }
     @Published var isImporting = false
     @Published var importProgress: EngineProgress?
@@ -132,10 +136,14 @@ final class LibraryStore: ObservableObject {
     @Published private(set) var analysisProgress: EngineProgress?
     /// Ids whose files couldn't be analyzed this session (missing or
     /// undecodable) - skipped on later runs so they aren't retried forever.
-    private var failedAnalysisIds: Set<String> = []
+    private var failedAnalysisIds: Set<String> = [] { didSet { statusCache = nil } }
     /// Tracks the engine couldn't fingerprint this session (e.g. the
     /// Essentia model isn't available) - not retried until relaunch.
-    private var noSoundProfileIds: Set<String> = []
+    private var noSoundProfileIds: Set<String> = [] { didSet { statusCache = nil } }
+    /// analysisStatus checks every file on disk - computed once per
+    /// library change (or drive plugged in / ejected), not on every redraw.
+    private var statusCache: AnalysisStatus?
+    private var volumeObservers: [NSObjectProtocol] = []
     @Published private(set) var isLookingUpMusicBrainz = false
     @Published private(set) var musicBrainzProgress: EngineProgress?
     private var musicBrainzTask: Task<Void, Never>?
@@ -148,17 +156,80 @@ final class LibraryStore: ObservableObject {
         tracks.first { $0.id == track.id } ?? track
     }
 
-    /// Tracks that still need vibe analysis and have a file to analyze.
-    /// Vibe and/or a sound fingerprint ("Sounds Like") still missing.
-    var tracksNeedingAnalysis: [Track] {
-        tracks.filter { track in
-            guard !track.filePath.isEmpty, !failedAnalysisIds.contains(track.id) else { return false }
-            return track.vibe == nil
-                || (Self.wantsSoundProfiles && track.hasSoundProfile != true && !noSoundProfileIds.contains(track.id))
+    /// Where the library's unfinished analysis stands.
+    struct AnalysisStatus {
+        /// Vibe and/or a sound fingerprint ("Sounds Like") still missing,
+        /// and the file is there to analyze.
+        var needed: [Track] = []
+        /// Unfinished, but the file isn't reachable (e.g. its USB isn't
+        /// plugged in) - analyzed once it's back.
+        var offline: [Track] = []
+        /// The engine tried and couldn't (undecodable file); retried only
+        /// if the file changes.
+        var unavailable: [Track] = []
+    }
+
+    var analysisStatus: AnalysisStatus {
+        if let statusCache { return statusCache }
+        let status = computeAnalysisStatus()
+        statusCache = status
+        return status
+    }
+
+    private func computeAnalysisStatus() -> AnalysisStatus {
+        var status = AnalysisStatus()
+        for track in tracks where !track.filePath.isEmpty {
+            let needsVibe = track.vibe == nil && !failedAnalysisIds.contains(track.id)
+            let needsProfile = Self.wantsSoundProfiles && track.hasSoundProfile != true
+                && !noSoundProfileIds.contains(track.id)
+            guard needsVibe || needsProfile else { continue }
+            guard let signature = Self.fileSignature(track.filePath) else {
+                status.offline.append(track)
+                continue
+            }
+            if track.analysisUnavailable == signature {
+                status.unavailable.append(track)
+            } else {
+                status.needed.append(track)
+            }
         }
+        return status
+    }
+
+    /// Tracks that still need analysis and have a file to analyze.
+    var tracksNeedingAnalysis: [Track] { analysisStatus.needed }
+
+    /// Size + modification date, or nil if the file isn't reachable.
+    nonisolated static func fileSignature(_ path: String) -> String? {
+        guard let attributes = try? FileManager.default.attributesOfItem(atPath: path) else { return nil }
+        let size = (attributes[.size] as? NSNumber)?.int64Value ?? 0
+        let modified = (attributes[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+        return "\(size)-\(Int(modified))"
+    }
+
+    /// Remembers that these files couldn't be analyzed (survives relaunch).
+    private func markUnavailable(_ ids: Set<String>) {
+        guard !ids.isEmpty else { return }
+        var updated = tracks
+        var changed = false
+        for idx in updated.indices where ids.contains(updated[idx].id) {
+            guard let signature = Self.fileSignature(updated[idx].filePath) else { continue }
+            updated[idx].analysisUnavailable = signature
+            changed = true
+        }
+        if changed { tracks = updated }
     }
 
     init() {
+        let center = NSWorkspace.shared.notificationCenter
+        for name in [NSWorkspace.didMountNotification, NSWorkspace.didUnmountNotification] {
+            volumeObservers.append(center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.statusCache = nil
+                    self?.objectWillChange.send()
+                }
+            })
+        }
         let file = Persistence.libraryFile
         if let saved = Persistence.load([Track].self, from: file) {
             tracks = saved
@@ -214,7 +285,10 @@ final class LibraryStore: ObservableObject {
         AnalysisStorage.clear()
         noSoundProfileIds = []
         var updated = tracks
-        for idx in updated.indices { updated[idx].hasSoundProfile = nil }
+        for idx in updated.indices {
+            updated[idx].hasSoundProfile = nil
+            updated[idx].analysisUnavailable = nil
+        }
         tracks = updated
     }
 
@@ -348,6 +422,7 @@ final class LibraryStore: ObservableObject {
                     .filter { Self.wantsSoundProfiles && $0.hasSoundProfile != true && !embedded.contains($0.id) }
                     .map(\.id)
                 self?.noSoundProfileIds.formUnion(missing)
+                self?.markUnavailable(Set(missing))
             } catch is CancellationError {
                 // Stopped by the user - everything received so far is kept.
             } catch {
@@ -371,6 +446,7 @@ final class LibraryStore: ObservableObject {
     private func drain(_ inbox: VibeInbox) {
         let (vibes, failedIds, embedded) = inbox.drain()
         failedAnalysisIds.formUnion(failedIds)
+        markUnavailable(failedIds)
         guard !vibes.isEmpty || !embedded.isEmpty else { return }
         // One assignment per chunk (one disk save), not one per track.
         var updated = tracks
@@ -516,11 +592,13 @@ final class LibraryStore: ObservableObject {
     /// Ranks a pool of candidate ids by how well each would follow
     /// `currentTrackId` (the last track in the setlist). Pass nil to get
     /// opener suggestions instead - useful when the setlist is empty.
-    func suggestNext(after currentTrackId: String?, candidates: [String], limit: Int = 5) async -> [Suggestion] {
+    func suggestNext(after currentTrackId: String?, candidates: [String], limit: Int = 5,
+                     shuffle: Bool = false, excluding: [String] = []) async -> [Suggestion] {
         guard !candidates.isEmpty else { return [] }
         do {
             var command: [String: Any] = [
                 "action": "suggest_next", "track_ids": candidates, "limit": limit,
+                "shuffle": shuffle, "exclude_ids": excluding,
                 "tracks": enginePool(candidates + [currentTrackId].compactMap { $0 }),
             ]
             if let currentTrackId { command["current_track_id"] = currentTrackId }

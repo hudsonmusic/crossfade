@@ -30,7 +30,7 @@ struct SetTimeline {
         let mixes = max(0, slots.count - 1)
         guard mixes > 0 else { return "One track: \(formatSetLength(length))" }
         let guesses = slots.filter(\.estimated).count
-        var text = "\(formatSetLength(endToEnd)) of music − \(formatSetLength(overlap)) of mixing overlap (\(mixes) mix\(mixes == 1 ? "" : "es")) ≈ \(formatSetLength(length))"
+        var text = "\(formatSetLength(endToEnd)) of music − \(overlap < 60 ? "\(Int(overlap.rounded()))s" : formatSetLength(overlap)) of mixing overlap (\(mixes) mix\(mixes == 1 ? "" : "es")) ≈ \(formatSetLength(length))"
         if guesses > 0 { text += " · \(guesses) mix point\(guesses == 1 ? "" : "s") estimated" }
         return text
     }

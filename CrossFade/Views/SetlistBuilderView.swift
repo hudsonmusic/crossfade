@@ -1,4 +1,5 @@
 import SwiftUI
+import UniformTypeIdentifiers
 
 struct SetlistBuilderView: View {
     @EnvironmentObject var setlist: SetlistStore
@@ -13,6 +14,12 @@ struct SetlistBuilderView: View {
     @State private var renameText = ""
     @AppStorage(Prefs.showMixPlans) private var showMixPlans = true
     @AppStorage(Prefs.minBlendBars) private var minBlendBars = 4
+    @AppStorage(Prefs.suggestKeyMatch) private var suggestKeyMatch = false
+    @AppStorage(Prefs.suggestBpmMatch) private var suggestBpmMatch = false
+    @AppStorage(Prefs.mixableBpmRange) private var mixableBpmRange = 6.0
+
+    /// How many "Suggested Next" tracks to show at once.
+    private static let suggestionCount = 8
 
     private var suggestedNextTracks: [Track] {
         nextSuggestions.compactMap { suggestion in library.tracks.first { $0.id == suggestion.id } }
@@ -85,10 +92,15 @@ struct SetlistBuilderView: View {
                 }
                 }
 
-                if !suggestedNextTracks.isEmpty || isLoadingSuggestions {
+                if !setlist.entries.isEmpty {
                     SuggestNextView(
                         tracks: suggestedNextTracks,
+                        after: setlist.entries.last.map { library.latest($0.track) },
                         isLoading: isLoadingSuggestions,
+                        keyMatch: $suggestKeyMatch,
+                        bpmMatch: $suggestBpmMatch,
+                        bpmRange: mixableBpmRange,
+                        onRefresh: { Task { await loadSuggestions(shuffle: true) } },
                         onSelect: { previewStore.select($0, in: suggestedNextTracks) },
                         onAdd: { track in
                             setlist.add(track)
@@ -115,17 +127,21 @@ struct SetlistBuilderView: View {
                 playing: previewStore.isPlaying
             )
         )
-        .dropDestination(for: String.self) { ids, _ in
-            var added = false
-            for id in ids {
-                if let track = library.tracks.first(where: { $0.id == id }) {
-                    setlist.add(track)
-                    added = true
+        .onDrop(of: [.plainText, .utf8PlainText, .text], isTargeted: $isDropTargeted) { providers in
+            let wanted = providers.filter { $0.canLoadObject(ofClass: NSString.self) }
+            guard !wanted.isEmpty else { return false }
+            for provider in wanted {
+                _ = provider.loadObject(ofClass: NSString.self) { object, _ in
+                    guard let id = object as? String else { return }
+                    Task { @MainActor in
+                        guard let track = library.tracks.first(where: { $0.id == id }) else { return }
+                        setlist.add(track)
+                        await loadSuggestions()
+                    }
                 }
             }
-            if added { Task { await loadSuggestions() } }
-            return added
-        } isTargeted: { isDropTargeted = $0 }
+            return true
+        }
         .navigationTitle("\(setlist.activeName)\(setlist.activeIsUnsaved ? " — unsaved" : "") (\(setlist.entries.count))")
         .toolbar {
             ToolbarItem(placement: .navigation) {
@@ -220,6 +236,8 @@ struct SetlistBuilderView: View {
         .task(id: setlist.entries.count) {
             await loadSuggestions()
         }
+        .onChange(of: suggestKeyMatch) { Task { await loadSuggestions() } }
+        .onChange(of: suggestBpmMatch) { Task { await loadSuggestions() } }
     }
 
     private func autoSequence() async {
@@ -234,38 +252,121 @@ struct SetlistBuilderView: View {
         setlist.entries = ordered.compactMap { byId[$0] }
     }
 
-    private func loadSuggestions() async {
+    /// Like Rekordbox's Related Tracks: the best few to follow the last
+    /// song, optionally narrowed to harmonic keys and/or a BPM range.
+    /// `shuffle` draws others from the strong matches instead.
+    private func loadSuggestions(shuffle: Bool = false) async {
         let inSetlist = Set(setlist.entries.map { $0.track.id })
-        let candidates = library.tracks.map { $0.id }.filter { !inSetlist.contains($0) }
+        let last = setlist.entries.last.map { library.latest($0.track) }
+        let candidates = library.tracks.filter { track in
+            guard !inSetlist.contains(track.id) else { return false }
+            if suggestKeyMatch, let lastKey = last?.key {
+                guard let key = track.key, key.distance(to: lastKey) <= 1.5 else { return false }
+            }
+            if suggestBpmMatch, let lastBpm = last?.bpm {
+                guard let bpm = track.bpm, abs(bpm - lastBpm) <= mixableBpmRange else { return false }
+            }
+            return true
+        }.map(\.id)
         guard !candidates.isEmpty else {
             nextSuggestions = []
             return
         }
         isLoadingSuggestions = true
         defer { isLoadingSuggestions = false }
-        let lastId = setlist.entries.last?.track.id
-        nextSuggestions = await library.suggestNext(after: lastId, candidates: candidates, limit: 3)
+        nextSuggestions = await library.suggestNext(
+            after: last?.id, candidates: candidates, limit: Self.suggestionCount,
+            shuffle: shuffle, excluding: shuffle ? nextSuggestions.map(\.id) : [])
     }
 }
 
 struct SuggestNextView: View {
     let tracks: [Track]
+    /// The set's last song - what the suggestions follow.
+    let after: Track?
     let isLoading: Bool
+    @Binding var keyMatch: Bool
+    @Binding var bpmMatch: Bool
+    let bpmRange: Double
+    let onRefresh: () -> Void
     let onSelect: (Track) -> Void
     let onAdd: (Track) -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            HStack {
+            HStack(spacing: 6) {
                 SectionLabel(title: "Suggested Next", systemImage: "sparkles")
                 Spacer()
-                if isLoading { ProgressView().controlSize(.mini) }
+                FilterChip(title: "Key", isOn: $keyMatch)
+                    .help("Only harmonic keys: same, relative, or ±1 on the Camelot wheel")
+                FilterChip(title: "BPM ±\(bpmRange.formatted(.number.precision(.fractionLength(0...1))))", isOn: $bpmMatch)
+                    .help("Only tracks within the mixable BPM range (set in Settings)")
+                if isLoading {
+                    ProgressView().controlSize(.mini).frame(width: 14)
+                } else {
+                    Button(action: onRefresh) { Image(systemName: "arrow.clockwise") }
+                        .buttonStyle(.plain)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .frame(width: 14)
+                        .help("Show other good matches")
+                }
             }
-            ForEach(tracks) { track in
-                SuggestionRow(track: track, onSelect: onSelect, onAdd: onAdd)
+            if tracks.isEmpty && !isLoading {
+                Text(keyMatch || bpmMatch ? "Nothing matches these filters." : "No suggestions yet.")
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
+            } else {
+                ScrollView {
+                    VStack(spacing: 0) {
+                        ForEach(tracks) { track in
+                            SuggestionRow(track: track, detail: relation(of: track),
+                                          onSelect: onSelect, onAdd: onAdd)
+                        }
+                    }
+                }
+                .frame(maxHeight: 200)
+                .scrollIndicators(.automatic)
             }
         }
         .panel(padding: 9)
+    }
+
+    /// "Same key · +2 BPM" - how this track sits against the last one.
+    private func relation(of track: Track) -> String? {
+        guard let after else { return nil }
+        var parts: [String] = []
+        if let a = after.key, let b = track.key {
+            switch a.distance(to: b) {
+            case 0: parts.append("same key")
+            case 1: parts.append("relative")
+            case 1.5: parts.append(b.number == a.number % 12 + 1 ? "+1 key" : "−1 key")
+            default: break
+            }
+        }
+        if let a = after.bpm, let b = track.bpm {
+            let delta = (b - a).rounded()
+            parts.append(delta == 0 ? "same BPM" : String(format: "%+.0f BPM", delta))
+        }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
+    }
+}
+
+/// Small on/off pill for narrowing suggestions.
+struct FilterChip: View {
+    let title: String
+    @Binding var isOn: Bool
+
+    var body: some View {
+        Button { isOn.toggle() } label: {
+            Text(title)
+                .font(.caption2.weight(.semibold))
+                .padding(.horizontal, 6)
+                .padding(.vertical, 2)
+                .background(Capsule().fill(isOn ? Theme.accent.opacity(0.85) : Theme.panelStrong))
+                .foregroundStyle(isOn ? Color.white : Color.secondary)
+        }
+        .buttonStyle(.plain)
     }
 }
 

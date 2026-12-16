@@ -242,7 +242,12 @@ struct LibraryView: View {
                             library.removeTrack(track.id)
                         }
                     }
-                    .draggable(track.id) {
+                    // AppKit-style item provider (plain text) rather than
+                    // .draggable: the classic drag path, which works the
+                    // same on every Mac and input device.
+                    .onDrag {
+                        NSItemProvider(object: track.id as NSString)
+                    } preview: {
                         LibraryRow(track: track, isSelected: false).frame(width: 260)
                     }
                     .onTapGesture { previewStore.select(track, in: filteredSorted) }
@@ -387,6 +392,8 @@ struct OpenerSuggestionsView: View {
 /// key + BPM, and an add button.
 struct SuggestionRow: View {
     let track: Track
+    /// Optional second-line note (e.g. how it matches the last song).
+    var detail: String? = nil
     let onSelect: (Track) -> Void
     let onAdd: (Track) -> Void
     @State private var hovering = false
@@ -396,7 +403,14 @@ struct SuggestionRow: View {
             EnergyMeter(energy: track.vibe?.energy, segments: 4)
             VStack(alignment: .leading, spacing: 0) {
                 Text(track.title).font(.caption.weight(.medium)).lineLimit(1)
-                Text(track.artist).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+                HStack(spacing: 4) {
+                    Text(track.artist).foregroundStyle(.secondary)
+                    if let detail {
+                        Text(detail).foregroundStyle(Theme.accent.opacity(0.9))
+                    }
+                }
+                .font(.caption2)
+                .lineLimit(1)
             }
             Spacer(minLength: 4)
             BPMLabel(bpm: track.bpm)

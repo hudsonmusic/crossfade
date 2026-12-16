@@ -66,6 +66,10 @@ struct Track: Codable, Identifiable, Hashable {
     /// True once the engine has stored this track's Discogs-EffNet sound
     /// fingerprint (used by "Sounds Like"; the vector itself lives engine-side).
     var hasSoundProfile: Bool?
+    /// The engine couldn't analyze or fingerprint this file. Holds the
+    /// file's size/date at the time, so it's retried only once the file
+    /// changes - not counted as "needs analysis" on every launch.
+    var analysisUnavailable: String?
     /// Release metadata from MusicBrainz, once looked up (matched or not).
     var musicBrainz: MusicBrainzInfo?
     /// The name as it came in (usually the filename) when Crossfade tidied

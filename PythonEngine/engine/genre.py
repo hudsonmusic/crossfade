@@ -28,6 +28,13 @@ def _models_dir() -> Path:
     there would be re-downloaded each time - keep them in Application
     Support instead."""
     if getattr(sys, "frozen", False):
+        # Shipped inside the app (build_engine.sh copies them next to the
+        # engine): no download, works offline and behind networks where
+        # the download hangs. Application Support is the fallback for
+        # builds without them.
+        bundled = Path(sys.executable).resolve().parent / "models"
+        if (bundled / "discogs-effnet-bs64-1.pb").exists():
+            return bundled
         return Path.home() / "Library" / "Application Support" / "Crossfade" / "models"
     return Path(__file__).resolve().parent.parent / "models"
 

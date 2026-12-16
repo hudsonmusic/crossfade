@@ -288,9 +288,14 @@ def suggest_openers(tracks: list[dict], limit: int = 5, shuffle: bool = False,
         )
         scored.append((cost, t))
     scored.sort(key=lambda pair: (pair[0], (pair[1].get("bpm") or 999)))
+    return _pick(scored, limit, shuffle, exclude)
+
+
+def _pick(scored: list, limit: int, shuffle: bool, exclude: set | None) -> list[dict]:
+    """Best `limit` of a sorted [(cost, track)] list. With shuffle ("show
+    me others"): a weighted draw from the best ~6x limit (better ones
+    more likely), skipping what's on screen now."""
     if shuffle:
-        # "Show me others": a weighted draw from the best ~25 openers
-        # (better ones more likely), skipping what's on screen now.
         exclude = exclude or set()
         pool = [pair for pair in scored[: max(25, limit * 6)] if pair[1]["id"] not in exclude] or scored[:limit]
         picked = []
@@ -303,7 +308,8 @@ def suggest_openers(tracks: list[dict], limit: int = 5, shuffle: bool = False,
     return [{"id": t["id"], "score": cost} for cost, t in scored[:limit]]
 
 
-def suggest_next(tracks: list[dict], current: dict | None, limit: int = 5) -> list[dict]:
+def suggest_next(tracks: list[dict], current: dict | None, limit: int = 5,
+                 shuffle: bool = False, exclude: set | None = None) -> list[dict]:
     """Ranks a pool of candidate tracks by how well each would follow
     `current` (the last track currently in the setlist, or None for "the
     setlist is empty, suggest an opener instead"). Pure local transition
@@ -314,7 +320,7 @@ def suggest_next(tracks: list[dict], current: dict | None, limit: int = 5) -> li
     `limit`.
     """
     if current is None:
-        return suggest_openers(tracks, limit=limit)
+        return suggest_openers(tracks, limit=limit, shuffle=shuffle, exclude=exclude)
     scored = [(_transition_cost(current, t), t) for t in tracks if t["id"] != current.get("id")]
     scored.sort(key=lambda pair: pair[0])
-    return [{"id": t["id"], "score": cost} for cost, t in scored[:limit]]
+    return _pick(scored, limit, shuffle, exclude)

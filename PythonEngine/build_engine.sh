@@ -36,6 +36,11 @@ rm -rf "$DEST/crossfade-engine" "$DEST/crossfade-engine.bundle"
 find "$DEST" -maxdepth 1 -name 'crossfade-engine *.bundle' -exec rm -rf {} +
 cp -R dist/crossfade-engine "$DEST/crossfade-engine.bundle"
 chmod +x "$DEST/crossfade-engine.bundle/crossfade-engine"
+# Ship the Essentia models (~20 MB) so sound profiles and genres never
+# depend on a first-run download (it can time out on some networks).
+mkdir -p "$DEST/crossfade-engine.bundle/models"
+cp models/discogs-effnet-bs64-1.pb models/genre_discogs400-discogs-effnet-1.pb \
+   models/genre_discogs400-discogs-effnet-1.json "$DEST/crossfade-engine.bundle/models/"
 
 echo "Done. Bundled engine at CrossFade/PythonEngine/crossfade-engine.bundle"
 echo "Rebuild the app in Xcode to pick it up."
