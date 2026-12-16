@@ -324,6 +324,9 @@ struct SuggestNextView: View {
                                           onSelect: onSelect, onAdd: onAdd)
                         }
                     }
+                    // Room for the overlay scroller, so it never sits on
+                    // top of the + buttons.
+                    .padding(.trailing, 14)
                 }
                 .frame(maxHeight: 200)
                 .scrollIndicators(.automatic)
