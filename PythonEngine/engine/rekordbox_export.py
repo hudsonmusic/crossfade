@@ -72,15 +72,10 @@ def _usb_master_ids(paths: list[str]) -> dict[str, str]:
     return out
 
 
-def export_xml(setlists: list[dict], output_path: str, folder_name: str = "Crossfade") -> dict:
-    """`setlists`: [{"name": str, "tracks": [{"title", "artist",
-    "file_path", "bpm", "duration_seconds"}, ...]}, ...] in set order.
-    Writes the XML to `output_path` and returns a summary."""
-    from pyrekordbox import RekordboxXml
-
-    all_paths = [t.get("file_path") or "" for s in setlists for t in s.get("tracks", [])]
+def _resolver(paths: list[str]):
+    """path -> (path Rekordbox knows for this song, matched?)."""
     by_id, desktop_paths, by_name = _desktop_index()
-    usb_ids = _usb_master_ids(all_paths) if by_id else {}
+    usb_ids = _usb_master_ids(paths) if by_id else {}
 
     def resolve(path: str) -> tuple[str, bool]:
         # A collection entry only counts if its file still exists - a
@@ -96,6 +91,58 @@ def export_xml(setlists: list[dict], output_path: str, folder_name: str = "Cross
         if len(candidates) == 1:
             return candidates[0], True
         return path, False
+
+    return resolve
+
+
+def export_m3u8(name: str, tracks: list[dict], output_path: str) -> dict:
+    """One set as an .m3u8 playlist, which Rekordbox imports in one step
+    (File > Import > Import Playlist, or drag it onto Playlists) - no
+    Preferences setup. Each song is listed at its own location (on the
+    USB it was imported from); the desktop collection isn't consulted.
+    Only the .m3u8 is written, on this Mac - never anything on a USB.
+    `tracks` as in export_xml, in set order."""
+    lines = ["#EXTM3U", f"#PLAYLIST:{name}"]
+    matched = 0
+    missing: list[str] = []
+    for t in tracks:
+        path = t.get("file_path") or ""
+        title = t.get("title") or os.path.basename(path) or "Unknown"
+        if not path:
+            missing.append(title)
+            continue
+        location = path
+        if not os.path.exists(location):
+            missing.append(title)
+            continue
+        matched += 1
+        duration = int(t.get("duration_seconds") or -1)
+        label = " - ".join(x for x in (t.get("artist"), t.get("title")) if x) or title
+        lines += [f"#EXTINF:{duration},{label}", location]
+
+    out = Path(output_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    tmp = out.with_name(out.name + ".tmp")
+    tmp.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    os.replace(tmp, out)
+    return {
+        "outputPath": str(out),
+        "playlistCount": 1,
+        "trackCount": matched,
+        "matchedCount": matched,
+        "newTrackTitles": [],
+        "missingTitles": missing,
+    }
+
+
+def export_xml(setlists: list[dict], output_path: str, folder_name: str = "Crossfade") -> dict:
+    """`setlists`: [{"name": str, "tracks": [{"title", "artist",
+    "file_path", "bpm", "duration_seconds"}, ...]}, ...] in set order.
+    Writes the XML to `output_path` and returns a summary."""
+    from pyrekordbox import RekordboxXml
+
+    all_paths = [t.get("file_path") or "" for s in setlists for t in s.get("tracks", [])]
+    resolve = _resolver(all_paths)
 
     xml = RekordboxXml(name="Crossfade", version="1.0", company="Crossfade")
     folder = xml.add_playlist_folder(folder_name)

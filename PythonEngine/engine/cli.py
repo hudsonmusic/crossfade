@@ -528,6 +528,19 @@ def handle_export_rekordbox_xml(command: dict) -> dict:
     return rekordbox_export.export_xml(setlists, command["output_path"])
 
 
+def handle_export_rekordbox_playlist(command: dict) -> dict:
+    tracks = [
+        {
+            "title": t.get("title"),
+            "artist": t.get("artist"),
+            "file_path": t.get("filePath"),
+            "duration_seconds": t.get("durationSeconds"),
+        }
+        for t in command.get("tracks", [])
+    ]
+    return rekordbox_export.export_m3u8(command.get("name") or "Crossfade Set", tracks, command["output_path"])
+
+
 def _file_date(path) -> str | None:
     """When the file landed on disk (birth time), ISO, for "Recently added"."""
     from datetime import datetime
@@ -588,6 +601,7 @@ def handle_suggest_next(command: dict) -> dict:
 _HANDLERS = {
     "analyze": handle_analyze,
     "analyze_vibe": handle_analyze_vibe,
+    "export_rekordbox_playlist": handle_export_rekordbox_playlist,
     "similar": handle_similar,
     "musicbrainz": handle_musicbrainz,
     "import_rekordbox": handle_import_rekordbox,

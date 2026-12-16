@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 
 /// Summary of a Rekordbox XML export (see PythonEngine/engine/rekordbox_export.py).
@@ -20,6 +21,38 @@ enum RekordboxExporter {
     static var outputURL: URL {
         FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Music/Crossfade/Crossfade Setlists.xml")
+    }
+
+    /// Where single-set playlist files go (one per set name).
+    static var setsFolder: URL {
+        FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Music/Crossfade/Sets")
+    }
+
+    /// The open set as "<name>.m3u8" - Rekordbox imports it as a new
+    /// playlist in one step (File > Import > Import Playlist, or drag it
+    /// onto Playlists), linked to the songs it already has.
+    static func exportPlaylist(name: String, tracks: [Track]) async throws -> RekordboxExportResult {
+        let safeName = name
+            .components(separatedBy: CharacterSet(charactersIn: "/:\\"))
+            .joined(separator: "-")
+            .trimmingCharacters(in: .whitespaces)
+        let url = setsFolder.appendingPathComponent((safeName.isEmpty ? "Crossfade Set" : safeName) + ".m3u8")
+        return try await EngineBridge.run(command: [
+            "action": "export_rekordbox_playlist",
+            "name": name,
+            "output_path": url.path,
+            "tracks": tracks.map { t -> [String: Any] in
+                var dict: [String: Any] = ["title": t.title, "artist": t.artist, "filePath": t.filePath]
+                if let duration = t.durationSeconds { dict["durationSeconds"] = duration }
+                return dict
+            },
+        ])
+    }
+
+    /// Opens Rekordbox if it's installed (it's where the next step happens).
+    static func openRekordbox() {
+        guard let app = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.pioneerdj.rekordboxdj") else { return }
+        NSWorkspace.shared.openApplication(at: app, configuration: NSWorkspace.OpenConfiguration())
     }
 
     static func export(_ setlists: [SavedSetlist]) async throws -> RekordboxExportResult {

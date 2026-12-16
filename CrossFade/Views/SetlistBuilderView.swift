@@ -170,7 +170,10 @@ struct SetlistBuilderView: View {
                         if let id = setlist.activeId { setlist.duplicateSetlist(id) }
                     }
                     Divider()
-                    Button("Export Setlists to Rekordbox") {
+                    Button("Send Set to Rekordbox") {
+                        NotificationCenter.default.post(name: .sendSetToRekordboxRequested, object: nil)
+                    }
+                    Button("Export All Setlists to Rekordbox (XML)") {
                         NotificationCenter.default.post(name: .exportRekordboxRequested, object: nil)
                     }
                     if setlist.setlists.count > 1 {
@@ -182,6 +185,15 @@ struct SetlistBuilderView: View {
                 } label: {
                     Label(setlist.activeName, systemImage: "list.bullet.rectangle")
                 }
+            }
+            ToolbarItem {
+                Button {
+                    NotificationCenter.default.post(name: .sendSetToRekordboxRequested, object: nil)
+                } label: {
+                    Label("Send to Rekordbox", systemImage: "square.and.arrow.up")
+                }
+                .disabled(setlist.entries.isEmpty)
+                .help("Make this set a new Rekordbox playlist, ready to drag onto your USB")
             }
             ToolbarItem {
                 Button {
