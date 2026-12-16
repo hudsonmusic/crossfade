@@ -74,10 +74,14 @@ final class SetlistStore: ObservableObject {
     @Published var activeId: String?
 
     init() {
-        if let saved = Persistence.load([SavedSetlist].self, from: Persistence.setlistsFile), !saved.isEmpty {
+        if let saved = Persistence.load([SavedSetlist].self, from: Persistence.setlistsFile) {
+            // Possibly empty: you deleted every set. Don't resurrect the
+            // legacy file below in that case.
             setlists = saved
-        } else if let legacyEntries = Persistence.load([SetlistEntry].self, from: Persistence.setlistFile) {
-            // One-time migration from the old single-setlist file.
+        } else if !FileManager.default.fileExists(atPath: Persistence.setlistsFile.path),
+                  let legacyEntries = Persistence.load([SetlistEntry].self, from: Persistence.setlistFile) {
+            // One-time migration from the old single-setlist file, only
+            // when there's no sets file at all yet.
             setlists = [SavedSetlist(name: "My Set", entries: legacyEntries)]
         }
         // Drop empty placeholder sets left by older versions ("My Set").

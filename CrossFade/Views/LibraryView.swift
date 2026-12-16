@@ -8,6 +8,10 @@ struct LibraryView: View {
     @AppStorage("pref.librarySort") private var sortField: SortField = .title
     @AppStorage("pref.librarySortReversed") private var sortReversed = false
     @State private var filterText: String = ""
+    /// The search box only holds the keyboard while you're typing in it -
+    /// otherwise space, arrows, Return and Delete would type into it
+    /// instead of controlling the player and the set.
+    @FocusState private var searchFocused: Bool
     @State private var editingTrack: Track?
     @State private var isDropTargeted = false
     @State private var openerSuggestions: [Suggestion] = []
@@ -95,6 +99,9 @@ struct LibraryView: View {
                         .font(.system(size: 11, weight: .semibold))
                     TextField("Search title or artist", text: $filterText)
                         .textFieldStyle(.plain)
+                        .focused($searchFocused)
+                        .onSubmit { searchFocused = false }
+                        .onExitCommand { searchFocused = false }
                     if !filterText.isEmpty {
                         Button { filterText = "" } label: {
                             Image(systemName: "xmark.circle.fill").foregroundStyle(.tertiary)
@@ -244,6 +251,8 @@ struct LibraryView: View {
             .listStyle(.plain)
             .scrollContentBackground(.hidden)
             .onChange(of: previewStore.selectedTrack?.id) { _, id in
+                // Picking a song hands the keys back to the player.
+                if id != nil { searchFocused = false }
                 guard let id, filteredSorted.contains(where: { $0.id == id }) else { return }
                 // Next run-loop turn: scrolling inside the same update that
                 // redraws the rows is a reentrant NSTableView operation.

@@ -23,7 +23,18 @@ struct ContentView: View {
         .background(Color(nsColor: .windowBackgroundColor))
         .background(WindowCloseGuard())
         .overlay(alignment: .top) { UpdateBanner() }
-        .onAppear { keyboard.install(preview: previewStore) }
+        .onAppear {
+            keyboard.install(preview: previewStore, setlist: setlist)
+            // With "Keyboard navigation" on, macOS puts the cursor in the
+            // first text field (the library search) when the window opens,
+            // and space then types instead of playing. Start with nothing
+            // focused; clicking the search box still focuses it.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
+                for window in NSApp.windows where window.isVisible && !(window is NSPanel) {
+                    if window.firstResponder is NSText { window.makeFirstResponder(nil) }
+                }
+            }
+        }
         .onReceive(NotificationCenter.default.publisher(for: .importFolderRequested)) { _ in
             presentFolderPicker()
         }

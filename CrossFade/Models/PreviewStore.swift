@@ -35,6 +35,30 @@ final class PreviewStore: ObservableObject {
         prefetchNeighbors()
     }
 
+    /// Return: adds the selected track to the open set (once).
+    func addSelected(to setlist: SetlistStore) {
+        guard let track = selectedTrack else { return }
+        setlist.add(track)
+    }
+
+    /// Delete: takes the selected track out of the open set. Never touches
+    /// the library. When you're browsing the set itself, the selection
+    /// moves on to the next track so you can keep deleting.
+    func removeSelected(from setlist: SetlistStore) {
+        guard let track = selectedTrack,
+              setlist.entries.contains(where: { $0.track.id == track.id }) else { return }
+        let browsingSet = context.map(\.id) == setlist.entries.map(\.track.id)
+        setlist.remove(track)
+        guard browsingSet, let idx = context.firstIndex(where: { $0.id == track.id }) else { return }
+        context.remove(at: idx)
+        if context.isEmpty {
+            selectedTrack = nil
+        } else {
+            selectedTrack = context[min(idx, context.count - 1)]
+            prefetchNeighbors()
+        }
+    }
+
     func requestPlayPause() {
         guard selectedTrack != nil else { return }
         playPauseRequests += 1
@@ -58,16 +82,17 @@ final class PreviewStore: ObservableObject {
 }
 
 /// App-wide keys: space = play/pause, ↑/↓ = previous/next track in the
-/// list you're browsing. Ignored while typing in a text field, and when a
+/// list you're browsing, Return = add it to the set, Delete = take it out
+/// of the set. Ignored while typing in a text field, and when a
 /// modifier key is held (so ⌘↑ etc. keep their usual meaning).
 @MainActor
 final class KeyboardControls {
     private var monitor: Any?
 
-    func install(preview: PreviewStore) {
+    func install(preview: PreviewStore, setlist: SetlistStore) {
         guard monitor == nil else { return }
-        monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak preview] event in
-            guard let preview else { return event }
+        monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak preview, weak setlist] event in
+            guard let preview, let setlist else { return event }
             if event.modifierFlags.intersection([.command, .option, .control]).isEmpty == false { return event }
             // Typing in a text field / text view: leave keys alone.
             if let responder = event.window?.firstResponder, responder is NSText || responder is NSTextView {
@@ -87,6 +112,14 @@ final class KeyboardControls {
                 return nil
             case 125: // down
                 preview.move(by: 1)
+                return nil
+            case 36, 76: // return, keypad enter
+                guard preview.selectedTrack != nil else { return event }
+                preview.addSelected(to: setlist)
+                return nil
+            case 51, 117: // delete, forward delete
+                guard preview.selectedTrack != nil else { return event }
+                preview.removeSelected(from: setlist)
                 return nil
             default:
                 return event
