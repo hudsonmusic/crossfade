@@ -30,11 +30,15 @@ pyinstaller --onedir --clean --noconfirm \
 
 DEST="../CrossFade/PythonEngine"
 mkdir -p "$DEST"
-rm -rf "$DEST/crossfade-engine" "$DEST/crossfade-engine.bundle"
+rm -rf "$DEST/crossfade-engine"
 # Stray copies ("crossfade-engine 2.bundle" from Finder/iCloud conflicts)
-# would be shipped inside the app too - doubling its size.
+# would be shipped inside the app too - tripling its size.
 find "$DEST" -maxdepth 1 -name 'crossfade-engine *.bundle' -exec rm -rf {} +
-cp -R dist/crossfade-engine "$DEST/crossfade-engine.bundle"
+# Update the folder in place (rsync --delete) rather than delete and
+# re-copy it: on an iCloud-synced Desktop, a deleted-then-recreated
+# folder comes back later as "crossfade-engine 2.bundle".
+mkdir -p "$DEST/crossfade-engine.bundle"
+rsync -a --delete --exclude models/ dist/crossfade-engine/ "$DEST/crossfade-engine.bundle/"
 chmod +x "$DEST/crossfade-engine.bundle/crossfade-engine"
 # Ship the Essentia models (~20 MB) so sound profiles and genres never
 # depend on a first-run download (it can time out on some networks).

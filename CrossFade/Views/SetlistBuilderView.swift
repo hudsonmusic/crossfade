@@ -187,12 +187,9 @@ struct SetlistBuilderView: View {
                 }
             }
             ToolbarItem {
-                Button {
+                SendToRekordboxButton(disabled: setlist.entries.isEmpty) {
                     NotificationCenter.default.post(name: .sendSetToRekordboxRequested, object: nil)
-                } label: {
-                    Label("Send to Rekordbox", systemImage: "square.and.arrow.up")
                 }
-                .disabled(setlist.entries.isEmpty)
                 .help("Make this set a new Rekordbox playlist, ready to drag onto your USB")
             }
             ToolbarItem {

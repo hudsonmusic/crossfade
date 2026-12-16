@@ -51,18 +51,8 @@ struct ContentView: View {
         .onReceive(NotificationCenter.default.publisher(for: .sendSetToRekordboxRequested)) { _ in
             Task { await sendSetToRekordbox() }
         }
-        .alert(
-            "Ready for Rekordbox",
-            isPresented: Binding(get: { sentSet != nil }, set: { if !$0 { sentSet = nil } }),
-            presenting: sentSet
-        ) { result in
-            Button("Open Rekordbox") {
-                NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: result.outputPath)])
-                RekordboxExporter.openRekordbox()
-            }
-            Button("Done", role: .cancel) {}
-        } message: { result in
-            Text(Self.sendSummary(result))
+        .sheet(isPresented: Binding(get: { sentSet != nil }, set: { if !$0 { sentSet = nil } })) {
+            if let sentSet { RekordboxGuideView(result: sentSet) }
         }
         .alert(
             "Exported to Rekordbox",
@@ -142,22 +132,6 @@ struct ContentView: View {
         } catch {
             library.lastError = "Couldn't make the Rekordbox playlist: \(error.localizedDescription)"
         }
-    }
-
-    private static func sendSummary(_ r: RekordboxExportResult) -> String {
-        let name = URL(fileURLWithPath: r.outputPath).lastPathComponent
-        var lines = ["Saved \(r.trackCount) tracks as “\(name)”."]
-        if !r.missingTitles.isEmpty {
-            let sample = r.missingTitles.prefix(3).joined(separator: ", ")
-            lines.append("⚠️ \(r.missingTitles.count) left out - no file found (is the USB plugged in?): \(sample)\(r.missingTitles.count > 3 ? "…" : "")")
-        }
-        lines.append("""
-
-        In Rekordbox:
-        1. Drag “\(name)” from the Finder window onto Playlists in the sidebar (or File → Import → Import Playlist).
-        2. Drag the new playlist onto your USB under Devices.
-        """)
-        return lines.joined(separator: "\n")
     }
 
     private static func exportSummary(_ r: RekordboxExportResult) -> String {
