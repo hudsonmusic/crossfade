@@ -59,7 +59,7 @@ import os
 import sys
 from pathlib import Path
 
-from . import analysis, genre, index, metadata, musicbrainz, names, rekordbox_export, rekordbox_import, sequencer, similarity, vibe
+from . import analysis, genre, index, metadata, musicbrainz, names, rekordbox_export, rekordbox_import, sequencer, similarity, suggest, vibe
 
 AUDIO_EXTENSIONS = {".mp3", ".wav", ".aiff", ".aif", ".flac", ".m4a"}
 _TRACK_CACHE_PATH = Path.home() / "Library" / "Application Support" / "Crossfade" / "track_cache.json"
@@ -564,7 +564,7 @@ def _pool(command: dict) -> list[dict]:
 
 
 def handle_sequence(command: dict) -> dict:
-    tracks = _pool(command)
+    tracks = _with_sound(_pool(command))
     track_ids = command.get("track_ids") or [t["id"] for t in tracks]
 
     missing = set(track_ids) - {t["id"] for t in tracks}
@@ -576,26 +576,84 @@ def handle_sequence(command: dict) -> dict:
     return {"ordered_track_ids": ordered_ids}
 
 
+def _with_sound(tracks: list[dict]) -> list[dict]:
+    """Adds each track's sound fingerprint ("embedding", by its file's
+    identity - see index.py) for suggestion scoring. Tracks without one
+    are scored without it."""
+    try:
+        store = similarity.EmbeddingStore()
+        if not store.ids:
+            return tracks
+        idx = index.AnalysisIndex()
+        keys = idx.keys_for([t["filePath"] for t in tracks if t.get("filePath")])
+        idx.save()
+    except Exception as exc:  # noqa: BLE001 - suggestions still work without sound
+        print(f"warning: sound profiles unavailable: {exc}", file=sys.stderr)
+        return tracks
+    for t in tracks:
+        k = keys.get(t.get("filePath") or "")
+        if k and k in store:
+            t["embedding"] = store.vectors[store.index[k]]
+    return tracks
+
+
 def handle_suggest_openers(command: dict) -> dict:
-    limit = command.get("limit", 5)
-    return {"suggestions": sequencer.suggest_openers(
-        _pool(command), limit=limit,
+    tracks = _with_sound(_pool(command))
+    return {"suggestions": suggest.suggest_openers(
+        tracks, limit=command.get("limit", 5),
         shuffle=bool(command.get("shuffle")), exclude=set(command.get("exclude_ids") or []))}
 
 
 def handle_suggest_next(command: dict) -> dict:
-    tracks = _pool(command)
+    """{"tracks": pool, "track_ids": candidates, "current_track_id",
+    "context_ids": set's last few (oldest first), "set_ids": whole set}"""
+    tracks = _with_sound(_pool(command))
+    by_id = {t["id"]: t for t in tracks}
     current_id = command.get("current_track_id")
-    current = command.get("current")
-    if current is None and current_id:
-        current = next((t for t in tracks if t["id"] == current_id), None) or _load_cache().get(current_id)
-    if command.get("tracks") is not None and command.get("track_ids") is not None:
+    current = by_id.get(current_id) if current_id else None
+    candidates = tracks
+    if command.get("track_ids") is not None:
         allowed = set(command["track_ids"])
-        tracks = [t for t in tracks if t["id"] in allowed]
-    limit = command.get("limit", 5)
-    return {"suggestions": sequencer.suggest_next(
-        tracks, current, limit=limit,
+        candidates = [t for t in tracks if t["id"] in allowed]
+    context = [by_id[i] for i in command.get("context_ids") or [] if i in by_id]
+    in_set = [by_id[i] for i in command.get("set_ids") or [] if i in by_id]
+    return {"suggestions": suggest.suggest_next(
+        candidates, current, context=context or None, in_set=in_set or None,
+        limit=command.get("limit", 8),
         shuffle=bool(command.get("shuffle")), exclude=set(command.get("exclude_ids") or []))}
+
+
+def handle_bridge(command: dict) -> dict:
+    """{"tracks": pool, "from_id", "to_id", "steps" (0 = auto), "set_ids",
+    "track_ids" (allowed in between), "count"}
+    -> {"steps": n, "routes": [{"ids": [...], "hops": [...]}]}"""
+    tracks = _with_sound(_pool(command))
+    by_id = {t["id"]: t for t in tracks}
+    a, b = by_id.get(command.get("from_id")), by_id.get(command.get("to_id"))
+    if not a or not b or not a.get("bpm") or not b.get("bpm") or not a.get("key") or not b.get("key"):
+        return {"routes": []}
+    in_set = [by_id[i] for i in command.get("set_ids") or [] if i in by_id]
+    candidates = tracks
+    if command.get("track_ids") is not None:
+        allowed = set(command["track_ids"])
+        candidates = [t for t in tracks if t["id"] in allowed]
+    count = int(command.get("count", 3))
+    steps = int(command.get("steps", 0))
+    if steps > 0:
+        return {"steps": steps, "routes": suggest.bridge(candidates, a, b, steps, in_set=in_set, count=count)}
+    # Auto: the fewest tracks where every mix is smooth, else the count
+    # whose roughest mix is clearly gentlest.
+    best = None
+    for n in range(1, 6):
+        routes = suggest.bridge(candidates, a, b, n, in_set=in_set, count=count)
+        if not routes:
+            continue
+        rough = max(routes[0]["hops"])
+        if rough < 1.2:
+            return {"steps": n, "routes": routes}
+        if best is None or rough < best[0] - 0.3:
+            best = (rough, n, routes)
+    return {"steps": best[1], "routes": best[2]} if best else {"steps": 0, "routes": []}
 
 
 _HANDLERS = {
@@ -610,6 +668,7 @@ _HANDLERS = {
     "sequence": handle_sequence,
     "suggest_openers": handle_suggest_openers,
     "suggest_next": handle_suggest_next,
+    "bridge": handle_bridge,
 }
 
 

@@ -6,6 +6,14 @@ import Foundation
 /// meant re-analyzing your entire library every session.
 enum Persistence {
     private static var directory: URL {
+        #if DEBUG
+        // Test builds can run on a copy of the data, never the real files.
+        if let override = ProcessInfo.processInfo.environment["CROSSFADE_DATA_DIR"], !override.isEmpty {
+            let dir = URL(fileURLWithPath: override, isDirectory: true)
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            return dir
+        }
+        #endif
         let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
         let dir = appSupport.appendingPathComponent("Crossfade", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)

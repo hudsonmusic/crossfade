@@ -593,13 +593,16 @@ final class LibraryStore: ObservableObject {
     /// `currentTrackId` (the last track in the setlist). Pass nil to get
     /// opener suggestions instead - useful when the setlist is empty.
     func suggestNext(after currentTrackId: String?, candidates: [String], limit: Int = 5,
-                     shuffle: Bool = false, excluding: [String] = []) async -> [Suggestion] {
+                     shuffle: Bool = false, excluding: [String] = [],
+                     setIds: [String] = []) async -> [Suggestion] {
         guard !candidates.isEmpty else { return [] }
         do {
             var command: [String: Any] = [
                 "action": "suggest_next", "track_ids": candidates, "limit": limit,
                 "shuffle": shuffle, "exclude_ids": excluding,
-                "tracks": enginePool(candidates + [currentTrackId].compactMap { $0 }),
+                "tracks": enginePool(candidates + setIds + [currentTrackId].compactMap { $0 }),
+                // The set's last few, for its energy trend and artist spacing.
+                "context_ids": Array(setIds.suffix(4)), "set_ids": setIds,
             ]
             if let currentTrackId { command["current_track_id"] = currentTrackId }
             let response: SuggestResponse = try await EngineBridge.run(command: command)
@@ -610,9 +613,29 @@ final class LibraryStore: ObservableObject {
         }
     }
 
-    /// What the engine's sequencer needs per track (id, bpm, key, vibe),
-    /// straight from the library - so every song counts, not only ones
-    /// the engine happened to analyze itself.
+    /// Bridge routes from one track to another through `candidates`
+    /// (steps 0 = let the engine pick how many). nil if the engine failed.
+    func bridge(from: Track, to: Track, steps: Int, candidates: [String],
+                setIds: [String]) async -> (steps: Int, routes: [[String]])? {
+        struct Route: Decodable { var ids: [String] }
+        struct Response: Decodable { var steps: Int; var routes: [Route] }
+        do {
+            let response: Response = try await EngineBridge.run(command: [
+                "action": "bridge", "from_id": from.id, "to_id": to.id, "steps": steps,
+                "track_ids": candidates, "set_ids": setIds, "count": 3,
+                "tracks": enginePool(candidates + setIds + [from.id, to.id]),
+            ])
+            return (response.steps, response.routes.map(\.ids))
+        } catch {
+            report(error)
+            return nil
+        }
+    }
+
+    /// What the engine needs per track to judge it - tempo, key, vibe,
+    /// plus name/artist (other versions, artist spacing), length and
+    /// intro (mixability), file (sound fingerprint) and favorite -
+    /// straight from the library, so every song counts.
     private func enginePool(_ ids: [String]?) -> [[String: Any]] {
         let pool: [Track]
         if let ids {
@@ -621,7 +644,9 @@ final class LibraryStore: ObservableObject {
         } else {
             pool = tracks
         }
-        return pool.map { track in
+        // Each id once (callers may pass overlapping lists).
+        var seen = Set<String>()
+        return pool.filter { seen.insert($0.id).inserted }.map { track in
             var item: [String: Any] = ["id": track.id]
             if let bpm = track.bpm { item["bpm"] = bpm }
             if let key = track.key { item["key"] = ["number": key.number, "is_major": key.isMajor] }
@@ -629,6 +654,15 @@ final class LibraryStore: ObservableObject {
                 item["vibe"] = ["energy": vibe.energy, "percussiveness": vibe.percussiveness,
                                 "density": vibe.density, "brightness": vibe.brightness]
             }
+            item["title"] = track.title
+            item["artist"] = track.artist
+            if !track.filePath.isEmpty { item["filePath"] = track.filePath }
+            if let duration = track.durationSeconds { item["durationSeconds"] = duration }
+            if let mood = track.phraseMood { item["phraseMood"] = mood }
+            if let phrases = track.phrases, !phrases.isEmpty {
+                item["introBeats"] = phrases.prefix { $0.kind == "intro" }.reduce(0) { $0 + $1.beats }
+            }
+            if TagStore.shared?.isFavorite(track.id) == true { item["favorite"] = true }
             return item
         }
     }

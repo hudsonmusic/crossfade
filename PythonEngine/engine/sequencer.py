@@ -118,7 +118,13 @@ def _transition_cost(a: dict, b: dict) -> float:
     vibe_a, vibe_b = a.get("vibe"), b.get("vibe")
     vibe_distance = _vibe_distance(vibe_a, vibe_b) if vibe_a and vibe_b else 1.0
 
-    return (bpm_delta / 4.0) * 0.35 + key_distance * 0.4 + vibe_distance * 0.25
+    cost = (bpm_delta / 4.0) * 0.35 + key_distance * 0.4 + vibe_distance * 0.25
+    # Sound fingerprints (when the CLI attached them): keep the set in
+    # one style rather than hopping between textures.
+    emb_a, emb_b = a.get("embedding"), b.get("embedding")
+    if emb_a is not None and emb_b is not None:
+        cost += max(0.0, 0.88 - float(emb_a @ emb_b)) * 2.5
+    return cost
 
 
 def _key_distance(key_a: dict, key_b: dict) -> float:

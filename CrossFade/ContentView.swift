@@ -36,6 +36,11 @@ struct ContentView: View {
                 }
             }
         }
+        .onReceive(NotificationCenter.default.publisher(for: .showTrackInfoRequested)) { note in
+            guard let id = note.object as? String, let track = library.tracks.first(where: { $0.id == id }) else { return }
+            if previewStore.selectedTrack?.id != id { previewStore.select(track, in: [track]) }
+            showingInspector = true
+        }
         .onReceive(NotificationCenter.default.publisher(for: .importFolderRequested)) { _ in
             presentFolderPicker()
         }

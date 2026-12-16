@@ -5,6 +5,7 @@ struct SetlistBuilderView: View {
     @EnvironmentObject var setlist: SetlistStore
     @EnvironmentObject var library: LibraryStore
     @EnvironmentObject var previewStore: PreviewStore
+    @EnvironmentObject var tagStore: TagStore
     @State private var isSequencing = false
     @State private var isDropTargeted = false
     @State private var nextSuggestions: [Suggestion] = []
@@ -12,10 +13,12 @@ struct SetlistBuilderView: View {
     @State private var showingStats = false
     @State private var renamingId: String?
     @State private var renameText = ""
+    @State private var bridge: BridgePair?
     @AppStorage(Prefs.showMixPlans) private var showMixPlans = true
     @AppStorage(Prefs.minBlendBars) private var minBlendBars = 4
     @AppStorage(Prefs.suggestKeyMatch) private var suggestKeyMatch = false
     @AppStorage(Prefs.suggestBpmMatch) private var suggestBpmMatch = false
+    @AppStorage("pref.suggestFavorites") private var suggestFavorites = false
     @AppStorage(Prefs.mixableBpmRange) private var mixableBpmRange = 6.0
 
     /// How many "Suggested Next" tracks to show at once.
@@ -43,41 +46,7 @@ struct SetlistBuilderView: View {
                 ScrollViewReader { proxy in
                 List {
                     ForEach(Array(setlist.entries.enumerated()), id: \.element.id) { index, entry in
-                        SetlistRow(
-                            index: index + 1,
-                            entry: entry,
-                            isSelected: previewStore.selectedTrack?.id == entry.track.id,
-                            isPlaying: previewStore.isPlaying && previewStore.selectedTrack?.id == entry.track.id,
-                            energy: library.latest(entry.track).vibe?.energy,
-                            transitionFromPrevious: index > 0
-                                ? library.latest(setlist.entries[index - 1].track).transition(to: library.latest(entry.track))
-                                : nil,
-                            isFirst: index == 0,
-                            setTime: timeline.slots[index].start,
-                            estimatedMixIn: index > 0 && timeline.slots[index - 1].estimated
-                                ? timeline.slots[index - 1].mixOut : nil,
-                            mixPlan: index > 0 && showMixPlans
-                                ? MixPlan.plan(
-                                    from: library.latest(setlist.entries[index - 1].track),
-                                    to: library.latest(entry.track),
-                                    minBlendBars: minBlendBars
-                                )
-                                : nil
-                        )
-                        .contentShape(Rectangle())
-                        .onTapGesture {
-                            previewStore.select(library.latest(entry.track), in: setlist.entries.map { library.latest($0.track) })
-                        }
-                        .contextMenu {
-                            Button(entry.pinned ? "Unpin" : "Pin to this position") {
-                                setlist.togglePin(entry.track)
-                            }
-                            Button("Remove from Setlist", role: .destructive) {
-                                setlist.remove(entry.track)
-                            }
-                        }
-                        .listRowSeparator(.hidden)
-                        .listRowInsets(EdgeInsets(top: 0, leading: 10, bottom: 0, trailing: 10))
+                        setRow(index: index, entry: entry, timeline: timeline)
                     }
                     .onMove { setlist.move(fromOffsets: $0, toOffset: $1) }
                     .onDelete { offsets in
@@ -92,6 +61,10 @@ struct SetlistBuilderView: View {
                 }
                 }
 
+                TransitionPreviewBanner()
+                    .padding(.horizontal, 10)
+                    .padding(.top, 8)
+
                 if !setlist.entries.isEmpty {
                     SuggestNextView(
                         tracks: suggestedNextTracks,
@@ -99,6 +72,7 @@ struct SetlistBuilderView: View {
                         isLoading: isLoadingSuggestions,
                         keyMatch: $suggestKeyMatch,
                         bpmMatch: $suggestBpmMatch,
+                        favoritesOnly: $suggestFavorites,
                         bpmRange: mixableBpmRange,
                         onRefresh: { Task { await loadSuggestions(shuffle: true) } },
                         onSelect: { previewStore.select($0, in: suggestedNextTracks) },
@@ -238,6 +212,23 @@ struct SetlistBuilderView: View {
                 renamingId = nil
             }
         }
+        .onReceive(NotificationCenter.default.publisher(for: .autoSequenceRequested)) { _ in
+            guard setlist.entries.count >= 3, !isSequencing else { return }
+            Task { await autoSequence() }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .bridgeRequested)) { note in
+            guard let request = note.object as? BridgeRequest,
+                  let to = library.tracks.first(where: { $0.id == request.toId }),
+                  let fromEntry = request.fromId.flatMap({ id in setlist.entries.first { $0.track.id == id } })
+                    ?? setlist.entries.last
+            else { return }
+            bridge = BridgePair(from: library.latest(fromEntry.track), to: to)
+        }
+        .sheet(item: $bridge) { pair in
+            BridgeView(from: pair.from, to: pair.to) { route in
+                insertBridge(route, from: pair.from, to: pair.to)
+            }
+        }
         .onReceive(NotificationCenter.default.publisher(for: .saveSetRequested)) { _ in
             renamingId = setlist.activeIsUnsaved ? "save" : setlist.activeId
             renameText = setlist.activeIsUnsaved ? setlist.suggestedName() : setlist.activeName
@@ -247,6 +238,86 @@ struct SetlistBuilderView: View {
         }
         .onChange(of: suggestKeyMatch) { Task { await loadSuggestions() } }
         .onChange(of: suggestBpmMatch) { Task { await loadSuggestions() } }
+        .onChange(of: suggestFavorites) { Task { await loadSuggestions() } }
+    }
+
+    /// One set row with its transition connector, actions and menu.
+    private func setRow(index: Int, entry: SetlistEntry, timeline: SetTimeline) -> some View {
+        let track = library.latest(entry.track)
+        let previous: Track? = index > 0 ? library.latest(setlist.entries[index - 1].track) : nil
+        let selected = previewStore.selectedTrack?.id == entry.track.id
+        let previewMix: (() -> Void)? = previous.map { prev in
+            { TransitionPlayer.shared.preview(from: prev, to: track, minBlendBars: minBlendBars) }
+        }
+        let findBridge: (() -> Void)? = previous.map { prev in
+            { bridge = BridgePair(from: prev, to: track) }
+        }
+        let estimated: Double? = index > 0 && timeline.slots[index - 1].estimated ? timeline.slots[index - 1].mixOut : nil
+        let plan: MixPlan? = showMixPlans ? previous.flatMap { MixPlan.plan(from: $0, to: track, minBlendBars: minBlendBars) } : nil
+        return SetlistRow(
+            index: index + 1,
+            entry: entry,
+            isSelected: selected,
+            isPlaying: previewStore.isPlaying && selected,
+            energy: track.vibe?.energy,
+            transitionFromPrevious: previous?.transition(to: track),
+            isFirst: index == 0,
+            isFavorite: tagStore.isFavorite(entry.track.id),
+            onBridge: findBridge,
+            onPreviewMix: previewMix,
+            setTime: timeline.slots[index].start,
+            estimatedMixIn: estimated,
+            mixPlan: plan
+        )
+        .contentShape(Rectangle())
+        .onTapGesture {
+            previewStore.select(track, in: setlist.entries.map { library.latest($0.track) })
+        }
+        .contextMenu {
+            Button("Play") { previewStore.play(track, in: setlist.entries.map { library.latest($0.track) }) }
+            Divider()
+            if let previewMix, let findBridge {
+                Button("Hear Mix from Previous Track", action: previewMix)
+                Button("Find a Bridge from Previous Track…", action: findBridge)
+                Divider()
+            }
+            Button(tagStore.isFavorite(entry.track.id) ? "Remove from Favorites" : "Add to Favorites") {
+                tagStore.toggleFavorite(entry.track.id)
+            }
+            Button(entry.pinned ? "Unpin" : "Pin to this position") {
+                setlist.togglePin(entry.track)
+            }
+            Button("Move to Start") { setlist.insert(entry.track, at: 0) }
+                .disabled(index == 0)
+            Button("Move to End") { setlist.insert(entry.track, at: setlist.entries.count) }
+                .disabled(index == setlist.entries.count - 1)
+            Divider()
+            Button("Show Info & Similar Tracks") { TrackActions.showInfo(track) }
+            Button("Show in Finder") { TrackActions.showInFinder(track) }
+            Button("Copy “Artist – Title”") { TrackActions.copyName(track) }
+            Divider()
+            Button("Remove from Setlist", role: .destructive) {
+                setlist.remove(entry.track)
+            }
+        }
+        .listRowSeparator(.hidden)
+        .listRowInsets(EdgeInsets(top: 0, leading: 10, bottom: 0, trailing: 10))
+    }
+
+    /// Puts a bridge route into the set: between the two tracks if the
+    /// target is already in the set, otherwise right after the start
+    /// track, followed by the target.
+    private func insertBridge(_ route: BridgeFinder.Route, from: Track, to: Track) {
+        var entries = setlist.entries
+        let existing = Set(entries.map(\.track.id))
+        let fresh = route.tracks.filter { !existing.contains($0.id) }.map { SetlistEntry(track: $0) }
+        if let targetIndex = entries.firstIndex(where: { $0.track.id == to.id }) {
+            entries.insert(contentsOf: fresh, at: targetIndex)
+        } else {
+            let startIndex = entries.firstIndex(where: { $0.track.id == from.id }).map { $0 + 1 } ?? entries.count
+            entries.insert(contentsOf: fresh + [SetlistEntry(track: to)], at: startIndex)
+        }
+        setlist.entries = entries
     }
 
     private func autoSequence() async {
@@ -269,6 +340,7 @@ struct SetlistBuilderView: View {
         let last = setlist.entries.last.map { library.latest($0.track) }
         let candidates = library.tracks.filter { track in
             guard !inSetlist.contains(track.id) else { return false }
+            if suggestFavorites, !tagStore.isFavorite(track.id) { return false }
             if suggestKeyMatch, let lastKey = last?.key {
                 guard let key = track.key, key.distance(to: lastKey) <= 1.5 else { return false }
             }
@@ -285,7 +357,8 @@ struct SetlistBuilderView: View {
         defer { isLoadingSuggestions = false }
         nextSuggestions = await library.suggestNext(
             after: last?.id, candidates: candidates, limit: Self.suggestionCount,
-            shuffle: shuffle, excluding: shuffle ? nextSuggestions.map(\.id) : [])
+            shuffle: shuffle, excluding: shuffle ? nextSuggestions.map(\.id) : [],
+            setIds: setlist.entries.map(\.track.id))
     }
 }
 
@@ -296,6 +369,7 @@ struct SuggestNextView: View {
     let isLoading: Bool
     @Binding var keyMatch: Bool
     @Binding var bpmMatch: Bool
+    @Binding var favoritesOnly: Bool
     let bpmRange: Double
     let onRefresh: () -> Void
     let onSelect: (Track) -> Void
@@ -306,6 +380,8 @@ struct SuggestNextView: View {
             HStack(spacing: 6) {
                 SectionLabel(title: "Suggested Next", systemImage: "sparkles")
                 Spacer()
+                FilterChip(title: "★", isOn: $favoritesOnly)
+                    .help("Only your favorites")
                 FilterChip(title: "Key", isOn: $keyMatch)
                     .help("Only harmonic keys: same, relative, or ±1 on the Camelot wheel")
                 FilterChip(title: "BPM ±\(bpmRange.formatted(.number.precision(.fractionLength(0...1))))", isOn: $bpmMatch)
@@ -322,7 +398,7 @@ struct SuggestNextView: View {
                 }
             }
             if tracks.isEmpty && !isLoading {
-                Text(keyMatch || bpmMatch ? "Nothing matches these filters." : "No suggestions yet.")
+                Text(keyMatch || bpmMatch || favoritesOnly ? "Nothing matches these filters." : "No suggestions yet.")
                     .font(.caption2)
                     .foregroundStyle(.tertiary)
             } else {
@@ -390,6 +466,9 @@ struct SetlistRow: View {
     var energy: Double? = nil
     let transitionFromPrevious: TransitionScore?
     var isFirst = false
+    var isFavorite = false
+    var onBridge: (() -> Void)? = nil
+    var onPreviewMix: (() -> Void)? = nil
     /// When this track comes in, in seconds into the set.
     var setTime: Double? = nil
     /// Bar-count guess for the mix point when there's no phrase plan.
@@ -399,7 +478,9 @@ struct SetlistRow: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             if !isFirst {
-                TransitionConnector(score: transitionFromPrevious, plan: mixPlan, estimatedMixIn: estimatedMixIn)
+                TransitionConnector(score: transitionFromPrevious, plan: mixPlan, estimatedMixIn: estimatedMixIn,
+                                    onBridge: onBridge, onPreviewMix: onPreviewMix,
+                                    previewId: entry.track.id)
             }
             HStack(spacing: 10) {
                 Group {
@@ -429,6 +510,11 @@ struct SetlistRow: View {
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
 
+                if isFavorite {
+                    Image(systemName: "star.fill")
+                        .font(.system(size: 10))
+                        .foregroundStyle(Theme.ok)
+                }
                 if entry.pinned {
                     Image(systemName: "pin.fill")
                         .font(.caption)
@@ -460,6 +546,12 @@ struct TransitionConnector: View {
     let score: TransitionScore?
     let plan: MixPlan?
     var estimatedMixIn: Double? = nil
+    var onBridge: (() -> Void)? = nil
+    var onPreviewMix: (() -> Void)? = nil
+    /// The incoming track's id - lights the preview button while its mix plays.
+    var previewId: String? = nil
+    @ObservedObject private var transitionPlayer = TransitionPlayer.shared
+    @State private var hovering = false
 
     private var label: String { score?.qualityLabel ?? "Unscored" }
     private var color: Color { score == nil ? Color.secondary : Theme.qualityColor(label) }
@@ -501,9 +593,6 @@ struct TransitionConnector: View {
                 .font(.system(size: 10.5).monospacedDigit())
                 .foregroundStyle(.secondary)
                 if let plan {
-                    Text(planDetail(plan))
-                        .font(.system(size: 10))
-                        .foregroundStyle(.tertiary)
                     ForEach(plan.warnings, id: \.self) { warning in
                         Label(warning, systemImage: "exclamationmark.triangle.fill")
                             .font(.system(size: 10))
@@ -512,10 +601,31 @@ struct TransitionConnector: View {
                 }
             }
             .padding(.vertical, 5)
+            Spacer(minLength: 4)
+            HStack(spacing: 5) {
+                if let onBridge, hovering || label == "Rough" {
+                    ConnectorButton(title: "Bridge", systemImage: "point.topleft.down.to.point.bottomright.curvepath",
+                                    prominent: label == "Rough", action: onBridge)
+                        .help("Find tracks to put in between, so this change happens gradually")
+                        .transition(.opacity)
+                }
+                if let onPreviewMix {
+                    let playing = transitionPlayer.isActive && transitionPlayer.incomingId == previewId
+                    ConnectorButton(title: playing ? "Stop" : "Hear Mix",
+                                    systemImage: playing ? "stop.fill" : "headphones",
+                                    prominent: playing) {
+                        playing ? transitionPlayer.stop() : onPreviewMix()
+                    }
+                    .help("Play this transition as it would sound: the outgoing track into this one, beatmatched at the mix point")
+                }
+            }
+            .padding(.top, 4)
         }
+        .contentShape(Rectangle())
+        .onHover { h in withAnimation(.easeOut(duration: 0.15)) { hovering = h } }
         .help(plan == nil
               ? "Transition score from BPM, key and vibe"
-              : "Phrase-aligned blend from Rekordbox phrase analysis: start this track so its intro ends exactly as the previous track's last phrase ends.")
+              : "\(planDetail(plan!)). Phrase-aligned from Rekordbox's phrase analysis: this track's intro ends exactly as the previous track's last phrase ends.")
     }
 
     private func bpmText(_ score: TransitionScore) -> String {
@@ -630,5 +740,95 @@ struct EnergyCurve: View {
                 }
             }
         }
+    }
+}
+
+
+/// The two ends of a bridge, for the sheet.
+struct BridgePair: Identifiable {
+    var id: String { from.id + ">" + to.id }
+    let from: Track
+    let to: Track
+}
+
+
+/// Small pill button on a transition connector.
+struct ConnectorButton: View {
+    let title: String
+    let systemImage: String
+    var prominent = false
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            Label(title, systemImage: systemImage)
+                .font(.system(size: 10, weight: .semibold))
+                .padding(.horizontal, 7)
+                .padding(.vertical, 3)
+                .background(Capsule().fill(prominent ? Theme.accent.opacity(0.85) : Theme.panelStrong))
+                .overlay(Capsule().strokeBorder(Theme.hairline, lineWidth: 0.5))
+                .foregroundStyle(prominent ? Color.white : Color.secondary)
+        }
+        .buttonStyle(.plain)
+    }
+}
+
+
+/// While a "Hear Mix" preview plays: which mix, where it is, and Stop.
+struct TransitionPreviewBanner: View {
+    @ObservedObject private var player = TransitionPlayer.shared
+
+    var body: some View {
+        Group {
+            if player.isActive {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 8) {
+                        Image(systemName: "headphones")
+                            .foregroundStyle(Theme.accent)
+                        Text(player.outgoingTitle).lineLimit(1).truncationMode(.tail)
+                        Image(systemName: "arrow.right").font(.caption2).foregroundStyle(.tertiary)
+                        Text(player.incomingTitle).lineLimit(1).truncationMode(.tail)
+                            .foregroundStyle(Theme.accent)
+                        Spacer(minLength: 6)
+                        Text("\(formatTime(player.elapsed)) / \(formatTime(player.length))")
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                        Button { player.stop() } label: {
+                            Image(systemName: "stop.fill")
+                        }
+                        .buttonStyle(.plain)
+                        .help("Stop (space)")
+                    }
+                    .font(.caption.weight(.medium))
+                    GeometryReader { geo in
+                        let w = geo.size.width
+                        let frac = player.length > 0 ? min(1, player.elapsed / player.length) : 0
+                        let drop = player.length > 0 ? player.dropAt / player.length : 0
+                        ZStack(alignment: .leading) {
+                            Capsule().fill(Theme.panelStrong)
+                            Capsule().fill(Theme.accent.opacity(0.8))
+                                .frame(width: w * frac)
+                                .animation(.linear(duration: 1), value: frac)
+                            Rectangle().fill(Color.white.opacity(0.8))
+                                .frame(width: 2, height: 9)
+                                .offset(x: w * drop - 1)
+                                .help("The incoming track's first beat")
+                        }
+                    }
+                    .frame(height: 5)
+                    if !player.detail.isEmpty {
+                        Text(player.detail).font(.caption2).foregroundStyle(.tertiary).lineLimit(1)
+                    }
+                }
+                .panel(padding: 9)
+                .transition(.opacity.combined(with: .move(edge: .bottom)))
+            } else if let error = player.error {
+                Label(error, systemImage: "exclamationmark.triangle.fill")
+                    .font(.caption)
+                    .foregroundStyle(Theme.ok)
+                    .panel(padding: 8)
+            }
+        }
+        .animation(.easeInOut(duration: 0.2), value: player.isActive)
     }
 }

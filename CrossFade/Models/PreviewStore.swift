@@ -59,6 +59,25 @@ final class PreviewStore: ObservableObject {
         }
     }
 
+    /// Select a track and start playing it (context menu > Play).
+    private var playOnLoad: String?
+
+    func play(_ track: Track, in list: [Track]) {
+        if selectedTrack?.id == track.id {
+            if !isPlaying { requestPlayPause() }
+            return
+        }
+        playOnLoad = track.id
+        select(track, in: list)
+    }
+
+    /// True once if `id` was asked to play when it loads.
+    func takePlayOnLoad(_ id: String) -> Bool {
+        guard playOnLoad == id else { return false }
+        playOnLoad = nil
+        return true
+    }
+
     func requestPlayPause() {
         guard selectedTrack != nil else { return }
         playPauseRequests += 1
@@ -83,7 +102,7 @@ final class PreviewStore: ObservableObject {
 
 /// App-wide keys: space = play/pause, ↑/↓ = previous/next track in the
 /// list you're browsing, Return = add it to the set, Delete = take it out
-/// of the set. Ignored while typing in a text field, and when a
+/// of the set, F = favorite. Ignored while typing in a text field, and when a
 /// modifier key is held (so ⌘↑ etc. keep their usual meaning).
 @MainActor
 final class KeyboardControls {
@@ -105,7 +124,16 @@ final class KeyboardControls {
             else { return event }
             switch event.keyCode {
             case 49: // space
+                // A transition preview playing: space stops it.
+                if TransitionPlayer.shared.isActive {
+                    TransitionPlayer.shared.stop()
+                    return nil
+                }
                 preview.requestPlayPause()
+                return nil
+            case 3: // f - star / unstar the selected track
+                guard let track = preview.selectedTrack, let tags = TagStore.shared else { return event }
+                tags.toggleFavorite(track.id)
                 return nil
             case 126: // up
                 preview.move(by: -1)

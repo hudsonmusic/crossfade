@@ -1,4 +1,7 @@
 import SwiftUI
+import AppKit
+import QuartzCore
+import Combine
 
 /// Persistent bottom player: shows whatever track is selected (Library,
 /// Setlist, suggestions...). Two layouts (Preferences > Playback, or the
@@ -22,8 +25,8 @@ struct PreviewBar: View {
     /// with a SwiftUI animation: the split view above is AppKit-backed and
     /// only follows real layout passes, so with a SwiftUI animation it
     /// jumped to its final size while the player was still moving.
-    @State private var deckAmount: CGFloat = PlayerStyle.current == .deck ? 1 : 0
-    @State private var tween: Task<Void, Never>?
+    @StateObject private var deck = DeckProgress(PlayerStyle.current == .deck ? 1 : 0)
+    @State private var tween = FrameTween()
     @AppStorage(Prefs.autoPlay) private var autoPlay = false
     @AppStorage(Prefs.keepPlayingOnArrow) private var keepPlaying = true
     @AppStorage(Prefs.previewStart) private var previewStart: PreviewStart = .beginning
@@ -45,7 +48,7 @@ struct PreviewBar: View {
                 .task(id: track.id) {
                     // Read before load() stops the previous track.
                     let wasPlaying = player.isPlaying
-                    loadAudio(library.latest(track), resume: autoPlay || (keepPlaying && wasPlaying))
+                    loadAudio(library.latest(track), resume: autoPlay || (keepPlaying && wasPlaying) || previewStore.takePlayOnLoad(track.id))
                 }
                 .task(id: "\(track.id)|\(style.rawValue)") {
                     await loadWaveform(library.latest(track))
@@ -55,6 +58,11 @@ struct PreviewBar: View {
                 }
                 .onChange(of: player.isPlaying) { _, playing in
                     previewStore.isPlaying = playing
+                    // Only one thing plays at a time.
+                    if playing { TransitionPlayer.shared.stop() }
+                }
+                .onReceive(NotificationCenter.default.publisher(for: .transitionPreviewStarted)) { _ in
+                    if player.isPlaying { player.togglePlayPause() }
                 }
                 .transition(.move(edge: .bottom).combined(with: .opacity))
             }
@@ -70,8 +78,7 @@ struct PreviewBar: View {
     /// so minimizing and expanding animate smoothly instead of swapping
     /// one view for another.
     private func playerLayout(_ track: Track) -> some View {
-        let deck = style == .deck
-        let amount = deckAmount
+        let isDeck = style == .deck
         let grid = BeatGrid(phrases: track.phrases, bpm: track.bpm)
         let mix = mixPins(for: track)
         return VStack(spacing: 0) {
@@ -80,9 +87,11 @@ struct PreviewBar: View {
                 TrackArt(track: track, size: 44, glow: player.isPlaying, embedded: true)
                 titleBlock(track).frame(width: 200, alignment: .leading)
                 ZStack {
-                    compactWaveform(track, mix: mix)
-                        .opacity(Double(max(0, 1 - amount * 2)))
-                        .allowsHitTesting(!deck)
+                    DeckFade(progress: deck, showsWhenOpen: false) {
+                        compactWaveform(track, mix: mix)
+                    }
+                    .allowsHitTesting(!isDeck)
+                    DeckFade(progress: deck, showsWhenOpen: true) {
                     HStack {
                         Spacer(minLength: 0)
                         VStack(alignment: .trailing, spacing: 1) {
@@ -94,7 +103,7 @@ struct PreviewBar: View {
                             mixCountdown(mix)
                         }
                     }
-                    .opacity(Double(max(0, amount * 2 - 1)))
+                    }
                 }
                 .frame(maxWidth: .infinity)
                 Isolated {
@@ -105,13 +114,12 @@ struct PreviewBar: View {
                 styleToggle
                 closeButton
             }
-            deckSection(track, grid: grid, mix: mix, visible: deck)
-                .frame(height: Self.deckHeight)
-                .padding(.top, 10)
-                .frame(height: (Self.deckHeight + 10) * amount, alignment: .top)
-                .clipped()
-                .opacity(Double(min(1, amount * 1.6)))
-                .allowsHitTesting(deck)
+            DeckReveal(progress: deck, height: Self.deckHeight + 10) {
+                deckSection(track, grid: grid, mix: mix, visible: isDeck)
+                    .frame(height: Self.deckHeight)
+                    .padding(.top, 10)
+            }
+            .allowsHitTesting(isDeck)
         }
     }
 
@@ -120,21 +128,14 @@ struct PreviewBar: View {
     /// Ease the deck open/closed over ~0.42 s, one real layout per display
     /// frame, so everything above (setlist, Suggested Next) moves with it.
     private func animateDeck(to target: CGFloat) {
-        tween?.cancel()
-        let start = deckAmount
-        guard start != target else { return }
-        let duration = 0.42
-        tween = Task { @MainActor in
-            let began = ProcessInfo.processInfo.systemUptime
-            while !Task.isCancelled {
-                let t = min(1, (ProcessInfo.processInfo.systemUptime - began) / duration)
-                // ease-in-out (smootherstep): no jolt at either end
-                let e = t * t * t * (t * (t * 6 - 15) + 10)
-                var tx = Transaction(); tx.disablesAnimations = true
-                withTransaction(tx) { deckAmount = start + (target - start) * CGFloat(e) }
-                if t >= 1 { break }
-                try? await Task.sleep(nanoseconds: 8_000_000)
-            }
+        let start = deck.amount
+        let deck = deck
+        guard start != target else { tween.stop(); return }
+        tween.run(duration: 0.36) { t in
+            // ease-in-out (smootherstep): no jolt at either end
+            let e = t * t * t * (t * (t * 6 - 15) + 10)
+            var tx = Transaction(); tx.disablesAnimations = true
+            withTransaction(tx) { deck.amount = start + (target - start) * CGFloat(e) }
         }
     }
 
@@ -449,5 +450,81 @@ struct MixPinsOverlay: View {
             }
         }
         .allowsHitTesting(false)
+    }
+}
+
+
+/// Runs a 0...1 progress callback once per screen refresh (display link),
+/// so frame-by-frame layout animations stay in step with the display
+/// instead of drifting like a sleep-based timer.
+@MainActor
+final class FrameTween: NSObject {
+    private var link: CADisplayLink?
+    private var began: CFTimeInterval = 0
+    private var duration: Double = 0.3
+    private var step: ((Double) -> Void)?
+
+    func run(duration: Double, _ step: @escaping (Double) -> Void) {
+        stop()
+        self.duration = max(0.01, duration)
+        self.step = step
+        began = CACurrentMediaTime()
+        let screen = NSApp.keyWindow?.screen ?? NSApp.mainWindow?.screen ?? NSScreen.main
+        guard let link = screen?.displayLink(target: self, selector: #selector(tick(_:))) else {
+            step(1)
+            self.step = nil
+            return
+        }
+        link.add(to: .main, forMode: .common)
+        self.link = link
+    }
+
+    @objc private func tick(_ link: CADisplayLink) {
+        let t = min(1, (CACurrentMediaTime() - began) / duration)
+        step?(t)
+        if t >= 1 { stop() }
+    }
+
+    func stop() {
+        link?.invalidate()
+        link = nil
+        step = nil
+    }
+}
+
+
+/// How far the deck is open (0...1). Kept out of PreviewBar's own state so
+/// each animation frame only re-renders the small wrappers below - the
+/// player, waveforms and visualizer are not rebuilt 60-120 times a second.
+@MainActor
+final class DeckProgress: ObservableObject {
+    @Published var amount: CGFloat
+    init(_ amount: CGFloat) { self.amount = amount }
+}
+
+/// Grows / shrinks to show the deck (clipped, fading in).
+struct DeckReveal<Content: View>: View {
+    @ObservedObject var progress: DeckProgress
+    let height: CGFloat
+    @ViewBuilder var content: Content
+
+    var body: some View {
+        let amount = progress.amount
+        content
+            .frame(height: height * amount, alignment: .top)
+            .clipped()
+            .opacity(Double(min(1, amount * 1.6)))
+    }
+}
+
+/// Cross-fades header pieces between the compact and deck layouts.
+struct DeckFade<Content: View>: View {
+    @ObservedObject var progress: DeckProgress
+    let showsWhenOpen: Bool
+    @ViewBuilder var content: Content
+
+    var body: some View {
+        let a = Double(progress.amount)
+        content.opacity(showsWhenOpen ? max(0, a * 2 - 1) : max(0, 1 - a * 2))
     }
 }

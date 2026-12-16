@@ -200,6 +200,14 @@ final class SetlistStore: ObservableObject {
         entries.append(SetlistEntry(track: track))
     }
 
+    /// Adds `track` at a position (or moves it there if it's in the set).
+    func insert(_ track: Track, at index: Int) {
+        var list = entries
+        let existing = list.firstIndex { $0.track.id == track.id }.map { list.remove(at: $0) }
+        list.insert(existing ?? SetlistEntry(track: track), at: max(0, min(index, list.count)))
+        entries = list
+    }
+
     func remove(_ track: Track) {
         entries.removeAll { $0.track.id == track.id }
     }

@@ -22,6 +22,7 @@ struct CrossfadeApp: App {
     @StateObject private var library = LibraryStore()
     @StateObject private var setlist = SetlistStore()
     @StateObject private var previewStore = PreviewStore()
+    @StateObject private var tags = TagStore()
     @AppStorage(Prefs.accent) private var accent: AccentChoice = .violet
 
     var body: some Scene {
@@ -33,6 +34,7 @@ struct CrossfadeApp: App {
                 .environmentObject(library)
                 .environmentObject(setlist)
                 .environmentObject(previewStore)
+                .environmentObject(tags)
                 .frame(minWidth: 1100, minHeight: 700)
                 // Booth-friendly: DJ software is dark, and the key/energy
                 // colors are tuned for a dark background.
@@ -69,7 +71,7 @@ struct CrossfadeApp: App {
                 Button("Import from Rekordbox…") {
                     NotificationCenter.default.post(name: .importRekordboxRequested, object: nil)
                 }
-                .keyboardShortcut("r", modifiers: [.command, .shift])
+                .keyboardShortcut("o", modifiers: [.command, .shift])
 
                 Divider()
 
@@ -88,7 +90,16 @@ struct CrossfadeApp: App {
                 }
                 .keyboardShortcut("e", modifiers: [.command, .shift])
             }
+            SetCommands(library: library, setlist: setlist, preview: previewStore)
+            ControlsCommands(library: library, setlist: setlist, preview: previewStore, tags: tags)
+            HelpCommands()
         }
+
+        Window("Crossfade Help", id: "help") {
+            HelpView().tint(Theme.accent)
+        }
+        .defaultSize(width: 640, height: 720)
+        .windowResizability(.contentMinSize)
 
         Settings {
             SettingsView()
@@ -106,4 +117,9 @@ extension Notification.Name {
     static let exportRekordboxRequested = Notification.Name("exportRekordboxRequested")
     static let saveSetRequested = Notification.Name("saveSetRequested")
     static let sendSetToRekordboxRequested = Notification.Name("sendSetToRekordboxRequested")
+    /// object: a BridgeRequest
+    static let bridgeRequested = Notification.Name("bridgeRequested")
+    /// object: track id - select it and open the info panel (Sounds Like).
+    static let showTrackInfoRequested = Notification.Name("showTrackInfoRequested")
+    static let autoSequenceRequested = Notification.Name("autoSequenceRequested")
 }

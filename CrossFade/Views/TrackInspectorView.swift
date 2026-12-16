@@ -6,7 +6,9 @@ import SwiftUI
 /// all of this, this is where you go look at it.
 struct TrackInspectorView: View {
     @EnvironmentObject var library: LibraryStore
+    @EnvironmentObject var tagStore: TagStore
     let track: Track?
+    @State private var newTag = ""
 
     var body: some View {
         ScrollView {
@@ -18,6 +20,14 @@ struct TrackInspectorView: View {
                             Text(track.title).font(.system(size: 16, weight: .bold)).fixedSize(horizontal: false, vertical: true)
                             Text(track.artist).font(.subheadline).foregroundStyle(.secondary)
                         }
+                        Spacer(minLength: 0)
+                        Button { tagStore.toggleFavorite(track.id) } label: {
+                            Image(systemName: tagStore.isFavorite(track.id) ? "star.fill" : "star")
+                                .font(.system(size: 16))
+                                .foregroundStyle(tagStore.isFavorite(track.id) ? Theme.ok : .secondary)
+                        }
+                        .buttonStyle(.plain)
+                        .help("Favorite (F)")
                     }
                     .padding(.bottom, 2)
 
@@ -36,6 +46,10 @@ struct TrackInspectorView: View {
                                 EnergyMeter(energy: track.vibe?.energy)
                             }
                         }
+                    }
+
+                    InspectorSection(title: "Tags") {
+                        TagEditor(trackId: track.id, newTag: $newTag)
                     }
 
                     InspectorSection(title: "Analysis") {
@@ -216,6 +230,104 @@ private struct VibeBar: View {
                 }
             }
             .frame(height: 6)
+        }
+    }
+}
+
+
+/// The track's tags as removable pills, an add field, and one-click
+/// chips for tags you already use.
+struct TagEditor: View {
+    @EnvironmentObject var tagStore: TagStore
+    let trackId: String
+    @Binding var newTag: String
+
+    var body: some View {
+        let current = tagStore.tags(for: trackId)
+        let others = tagStore.allTags.filter { !tagStore.has($0, trackId) }.prefix(10)
+        VStack(alignment: .leading, spacing: 7) {
+            if !current.isEmpty {
+                FlowRow(spacing: 5) {
+                    ForEach(current, id: \.self) { tag in
+                        Button { tagStore.remove(tag, from: trackId) } label: {
+                            HStack(spacing: 3) {
+                                Text(tag)
+                                Image(systemName: "xmark").font(.system(size: 7, weight: .bold))
+                            }
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .padding(.horizontal, 7).padding(.vertical, 3)
+                            .background(Capsule().fill(Theme.accent.opacity(0.25)))
+                            .foregroundStyle(Theme.accent)
+                        }
+                        .buttonStyle(.plain)
+                        .help("Remove this tag")
+                    }
+                }
+            }
+            HStack(spacing: 6) {
+                Image(systemName: "tag").font(.caption).foregroundStyle(.secondary)
+                TextField("Add a tag (dubby, vocal, tool…)", text: $newTag)
+                    .textFieldStyle(.plain)
+                    .font(.caption)
+                    .onSubmit(addTyped)
+                if !TagStore.clean(newTag).isEmpty {
+                    Button("Add", action: addTyped)
+                        .buttonStyle(.plain)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(Theme.accent)
+                }
+            }
+            .padding(.horizontal, 7).padding(.vertical, 5)
+            .background(Theme.panelStrong, in: RoundedRectangle(cornerRadius: 6))
+            if !others.isEmpty {
+                FlowRow(spacing: 5) {
+                    ForEach(Array(others), id: \.self) { tag in
+                        Button { tagStore.add(tag, to: trackId) } label: {
+                            Text("+ \(tag)")
+                                .font(.system(size: 10.5))
+                                .padding(.horizontal, 7).padding(.vertical, 3)
+                                .background(Capsule().strokeBorder(Theme.hairline))
+                                .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+        }
+    }
+}
+
+extension TagEditor {
+    private func addTyped() {
+        for tag in newTag.split(separator: ",") { tagStore.add(String(tag), to: trackId) }
+        newTag = ""
+    }
+}
+
+/// Wraps its children onto new lines, like words.
+struct FlowRow: Layout {
+    var spacing: CGFloat = 6
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let width = proposal.width ?? 300
+        var x: CGFloat = 0, y: CGFloat = 0, row: CGFloat = 0
+        for view in subviews {
+            let size = view.sizeThatFits(.unspecified)
+            if x > 0, x + size.width > width { x = 0; y += row + spacing; row = 0 }
+            x += size.width + spacing
+            row = max(row, size.height)
+        }
+        return CGSize(width: width, height: y + row)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        var x = bounds.minX, y = bounds.minY, row: CGFloat = 0
+        for view in subviews {
+            let size = view.sizeThatFits(.unspecified)
+            if x > bounds.minX, x + size.width > bounds.maxX { x = bounds.minX; y += row + spacing; row = 0 }
+            view.place(at: CGPoint(x: x, y: y), proposal: ProposedViewSize(size))
+            x += size.width + spacing
+            row = max(row, size.height)
         }
     }
 }

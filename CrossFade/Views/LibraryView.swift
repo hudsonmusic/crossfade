@@ -5,6 +5,7 @@ struct LibraryView: View {
     @EnvironmentObject var library: LibraryStore
     @EnvironmentObject var setlist: SetlistStore
     @EnvironmentObject var previewStore: PreviewStore
+    @EnvironmentObject var tagStore: TagStore
     @AppStorage("pref.librarySort") private var sortField: SortField = .title
     @AppStorage("pref.librarySortReversed") private var sortReversed = false
     @State private var filterText: String = ""
@@ -19,7 +20,14 @@ struct LibraryView: View {
     @State private var showOpeners = true
     @State private var compatibleOnly = false
     @State private var confirmingClear = false
+    @AppStorage("pref.favoritesOnly") private var favoritesOnly = false
+    /// Tags the list is narrowed to (a track must have all of them).
+    @State private var tagFilter: Set<String> = []
+    /// Track getting a new tag typed in (context menu > New Tag…).
+    @State private var taggingTrack: Track?
+    @State private var newTagText = ""
     @AppStorage(Prefs.mixableBpmRange) private var mixableBpmRange = 6.0
+    @AppStorage(Prefs.minBlendBars) private var minBlendBars = 4
 
     enum SortField: String, CaseIterable, Identifiable {
         case recent = "Recently Added", title = "Title A–Z", artist = "Artist A–Z",
@@ -46,8 +54,15 @@ struct LibraryView: View {
             ? library.tracks
             : library.tracks.filter {
                 $0.title.localizedCaseInsensitiveContains(filterText) ||
-                $0.artist.localizedCaseInsensitiveContains(filterText)
+                $0.artist.localizedCaseInsensitiveContains(filterText) ||
+                tagStore.has(filterText, $0.id)
             }
+        if favoritesOnly {
+            filtered = filtered.filter { tagStore.isFavorite($0.id) }
+        }
+        if !tagFilter.isEmpty {
+            filtered = filtered.filter { track in tagFilter.allSatisfy { tagStore.has($0, track.id) } }
+        }
         if compatibleOnly, let lastKey = lastSetlistTrack?.key {
             let lastBpm = lastSetlistTrack?.bpm
             // "Compatible" = Smooth or OK by the same key-distance scale
@@ -134,6 +149,37 @@ struct LibraryView: View {
                     .fixedSize()
                     .help("Sort the library")
 
+                    Toggle(isOn: $favoritesOnly) {
+                        Image(systemName: favoritesOnly ? "star.fill" : "star")
+                    }
+                    .toggleStyle(.button)
+                    .controlSize(.small)
+                    .tint(Theme.ok)
+                    .help("Only show your favorites (F stars the selected track)")
+
+                    if !tagStore.allTags.isEmpty {
+                        Menu {
+                            ForEach(tagStore.allTags, id: \.self) { tag in
+                                Toggle(tag, isOn: Binding(
+                                    get: { tagFilter.contains(tag) },
+                                    set: { on in if on { tagFilter.insert(tag) } else { tagFilter.remove(tag) } }))
+                            }
+                            if !tagFilter.isEmpty {
+                                Divider()
+                                Button("Show All Tags") { tagFilter = [] }
+                            }
+                        } label: {
+                            Label(tagFilter.isEmpty ? "Tags" : tagFilter.sorted().joined(separator: " + "),
+                                  systemImage: tagFilter.isEmpty ? "tag" : "tag.fill")
+                                .font(.system(size: 11, weight: .medium))
+                        }
+                        .menuStyle(.button)
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .fixedSize()
+                        .help("Only show tracks with these tags")
+                    }
+
                     Spacer(minLength: 0)
 
                     if lastSetlistTrack != nil {
@@ -196,7 +242,7 @@ struct LibraryView: View {
                 .padding(.bottom, 8)
             }
 
-            if showOpeners && filterText.isEmpty && !library.tracks.isEmpty {
+            if showOpeners && filterText.isEmpty && !library.tracks.isEmpty && setlist.entries.isEmpty {
                 OpenerSuggestionsView(
                     tracks: openerTracks,
                     isLoading: isLoadingOpeners,
@@ -230,17 +276,15 @@ struct LibraryView: View {
                 LibraryRow(
                     track: track,
                     isSelected: previewStore.selectedTrack?.id == track.id,
-                    isPlaying: previewStore.isPlaying && previewStore.selectedTrack?.id == track.id
+                    isPlaying: previewStore.isPlaying && previewStore.selectedTrack?.id == track.id,
+                    isFavorite: tagStore.isFavorite(track.id),
+                    tags: tagStore.tags(for: track.id),
+                    onToggleFavorite: { tagStore.toggleFavorite(track.id) }
                 )
                     .listRowSeparator(.hidden)
                     .listRowInsets(EdgeInsets(top: 2, leading: 8, bottom: 2, trailing: 8))
                     .contextMenu {
-                        Button("Add to Setlist") { setlist.add(track) }
-                        Button("Edit Info…") { editingTrack = track }
-                        Divider()
-                        Button("Remove from Library", role: .destructive) {
-                            library.removeTrack(track.id)
-                        }
+                        libraryMenu(track)
                     }
                     // AppKit-style item provider (plain text) rather than
                     // .draggable: the classic drag path, which works the
@@ -266,6 +310,18 @@ struct LibraryView: View {
             }
             }
         }
+        .alert("New Tag", isPresented: Binding(get: { taggingTrack != nil }, set: { if !$0 { taggingTrack = nil } })) {
+            TextField("e.g. dubby, vocal, tool", text: $newTagText)
+            Button("Cancel", role: .cancel) { taggingTrack = nil }
+            Button("Add") {
+                if let track = taggingTrack {
+                    for tag in newTagText.split(separator: ",") { tagStore.add(String(tag), to: track.id) }
+                }
+                taggingTrack = nil
+            }
+        } message: {
+            Text(taggingTrack.map { "For “\($0.title)”. Separate several with commas." } ?? "")
+        }
         .sheet(item: $editingTrack) { track in
             EditTrackView(track: track) { title, artist in
                 library.updateTrackInfo(id: track.id, title: title, artist: artist)
@@ -290,7 +346,7 @@ struct LibraryView: View {
         .navigationTitle("Library (\(library.tracks.count))")
         .toolbar {
             ToolbarItem {
-                Menu("Import") {
+                Menu {
                     Button("From Folder…") {
                         NotificationCenter.default.post(name: .importFolderRequested, object: nil)
                     }
@@ -302,16 +358,17 @@ struct LibraryView: View {
                     Button("Look Up Release Info on MusicBrainz") { library.startMusicBrainzLookup() }
                         .disabled(library.isLookingUpMusicBrainz || library.tracks.isEmpty)
                     Text("Label, release, year - about 1 track/second; sends only artist + title")
-                }
-            }
-            ToolbarItem {
-                Button(role: .destructive) {
-                    confirmingClear = true
+                    Divider()
+                    Button("Clear Library…", role: .destructive) { confirmingClear = true }
+                        .disabled(library.tracks.isEmpty || library.isImporting)
                 } label: {
-                    Label("Clear Library", systemImage: "trash")
+                    ImportButtonLabel()
                 }
-                .help("Remove all songs from the library")
-                .disabled(library.tracks.isEmpty || library.isImporting)
+                .menuStyle(.button)
+                .buttonStyle(.plain)
+                .menuIndicator(.hidden)
+                .fixedSize()
+                .help("Import songs from a Rekordbox USB or a folder")
             }
         }
         .confirmationDialog(
@@ -332,6 +389,48 @@ struct LibraryView: View {
         .onChange(of: library.isAnalyzing) { _, analyzing in
             // Openers depend on vibe data, so refresh once a run finishes.
             if !analyzing { Task { await loadOpeners() } }
+        }
+    }
+
+    /// Right-click menu for a library track.
+    @ViewBuilder
+    private func libraryMenu(_ track: Track) -> some View {
+        let inSet = setlist.entries.contains { $0.track.id == track.id }
+        let last = setlist.entries.last.map { library.latest($0.track) }
+        Button("Play") { previewStore.play(track, in: filteredSorted) }
+        Divider()
+        Button(inSet ? "Already in Setlist" : "Add to Setlist") { setlist.add(track) }
+            .disabled(inSet)
+        Button(inSet ? "Move to Start of Setlist" : "Add to Start of Setlist") { setlist.insert(track, at: 0) }
+        if let last, !inSet {
+            Button("Hear Mix from “\(last.title)”") {
+                TransitionPlayer.shared.preview(from: last, to: library.latest(track), minBlendBars: minBlendBars)
+            }
+            Button("Bridge to This Track…") {
+                NotificationCenter.default.post(name: .bridgeRequested, object: BridgeRequest(toId: track.id))
+            }
+        }
+        Divider()
+        Button(tagStore.isFavorite(track.id) ? "Remove from Favorites" : "Add to Favorites") {
+            tagStore.toggleFavorite(track.id)
+        }
+        Menu("Tags") {
+            ForEach(tagStore.allTags, id: \.self) { tag in
+                Toggle(tag, isOn: Binding(
+                    get: { tagStore.has(tag, track.id) },
+                    set: { _ in tagStore.toggle(tag, on: track.id) }))
+            }
+            if !tagStore.allTags.isEmpty { Divider() }
+            Button("New Tag…") { newTagText = ""; taggingTrack = track }
+        }
+        Divider()
+        Button("Show Info & Similar Tracks") { TrackActions.showInfo(track) }
+        Button("Show in Finder") { TrackActions.showInFinder(track) }
+        Button("Copy “Artist – Title”") { TrackActions.copyName(track) }
+        Button("Edit Info…") { editingTrack = track }
+        Divider()
+        Button("Remove from Library", role: .destructive) {
+            library.removeTrack(track.id)
         }
     }
 
@@ -436,6 +535,10 @@ struct LibraryRow: View {
     let track: Track
     var isSelected = false
     var isPlaying = false
+    var isFavorite = false
+    var tags: [String] = []
+    var onToggleFavorite: (() -> Void)? = nil
+    @State private var hovering = false
     @AppStorage(Prefs.showGenre) private var showGenre = true
     @AppStorage(Prefs.compactRows) private var compact = false
 
@@ -463,6 +566,9 @@ struct LibraryRow: View {
                     Text(track.artist)
                         .lineLimit(1)
                         .truncationMode(.tail)
+                    ForEach(tags.prefix(3), id: \.self) { tag in
+                        TagPill(tag: tag)
+                    }
                     if showGenre, let genre = track.genre {
                         Text("·").foregroundStyle(.quaternary)
                         Text(genre)
@@ -476,17 +582,24 @@ struct LibraryRow: View {
             }
             .frame(maxWidth: .infinity, alignment: .leading)
 
-            if track.phrases?.isEmpty == false {
-                Image(systemName: "rectangle.split.3x1.fill")
-                    .font(.system(size: 9))
-                    .foregroundStyle(.tertiary)
-                    .help("Has Rekordbox phrase analysis")
-            }
             if !track.isAnalyzed {
                 Image(systemName: "waveform.badge.exclamationmark")
                     .font(.caption)
                     .foregroundStyle(Theme.ok)
                     .help("Not analyzed yet (no vibe data) - use Analyze above the list")
+            }
+            if let onToggleFavorite, isFavorite || hovering || isSelected {
+                Button(action: onToggleFavorite) {
+                    Image(systemName: isFavorite ? "star.fill" : "star")
+                        .font(.system(size: 11))
+                        .foregroundStyle(isFavorite ? Theme.ok : Color.white.opacity(0.35))
+                }
+                .buttonStyle(.plain)
+                .help(isFavorite ? "Favorite - click to remove" : "Add to favorites (F)")
+            } else if onToggleFavorite != nil {
+                Color.clear.frame(width: 12, height: 12)
+            } else if isFavorite {
+                Image(systemName: "star.fill").font(.system(size: 10)).foregroundStyle(Theme.ok)
             }
             EnergyMeter(energy: track.vibe?.energy)
             BPMLabel(bpm: track.bpm)
@@ -495,6 +608,7 @@ struct LibraryRow: View {
         .frame(height: compact ? 26 : 36)
         .padding(.horizontal, 8)
         .contentShape(Rectangle())
+        .onHover { hovering = $0 }
         .rowBackground(selected: isSelected)
     }
 }
@@ -563,5 +677,43 @@ struct EditTrackView: View {
         }
         .padding(20)
         .frame(width: 320)
+    }
+}
+
+
+/// A small tag capsule ("dubby").
+struct TagPill: View {
+    let tag: String
+
+    var body: some View {
+        Text(tag)
+            .font(.system(size: 9, weight: .semibold))
+            .padding(.horizontal, 5)
+            .padding(.vertical, 1)
+            .background(Capsule().fill(Theme.accent.opacity(0.18)))
+            .foregroundStyle(Theme.accent.opacity(0.95))
+            .lineLimit(1)
+            .fixedSize()
+    }
+}
+
+
+/// The library's Import menu button. macOS already draws a glass pill
+/// around toolbar items, so this is just the content: an accent icon,
+/// the word, and a small chevron - no second capsule inside the pill.
+struct ImportButtonLabel: View {
+    var body: some View {
+        HStack(spacing: 5) {
+            Image(systemName: "square.and.arrow.down")
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(Theme.accent)
+            Text("Import")
+                .font(.system(size: 12, weight: .medium))
+            Image(systemName: "chevron.down")
+                .font(.system(size: 7.5, weight: .bold))
+                .foregroundStyle(.secondary)
+        }
+        .padding(.horizontal, 12)
+        .contentShape(Rectangle())
     }
 }
