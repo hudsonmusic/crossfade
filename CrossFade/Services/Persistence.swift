@@ -27,6 +27,17 @@ enum Persistence {
         }
     }
 
+    /// Copy of the library from the last launch (and from just before a
+    /// Clear Library), so an emptied library can always be restored.
+    static var libraryBackupFile: URL { directory.appendingPathComponent("library.backup.json") }
+
+    /// Copies `url` to `backup`, replacing an older backup.
+    static func backUp(_ url: URL, to backup: URL) {
+        guard FileManager.default.fileExists(atPath: url.path) else { return }
+        try? FileManager.default.removeItem(at: backup)
+        try? FileManager.default.copyItem(at: url, to: backup)
+    }
+
     static func load<T: Decodable>(_ type: T.Type, from url: URL) -> T? {
         guard let data = try? Data(contentsOf: url) else { return nil }
         return try? JSONDecoder().decode(T.self, from: data)

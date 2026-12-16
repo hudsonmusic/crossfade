@@ -159,8 +159,15 @@ final class LibraryStore: ObservableObject {
     }
 
     init() {
-        if let saved = Persistence.load([Track].self, from: Persistence.libraryFile) {
+        let file = Persistence.libraryFile
+        if let saved = Persistence.load([Track].self, from: file) {
             tracks = saved
+            if !saved.isEmpty { Persistence.backUp(file, to: Persistence.libraryBackupFile) }
+        } else if FileManager.default.fileExists(atPath: file.path) {
+            // Unreadable: keep it aside before anything saves over it.
+            let stamp = Int(Date().timeIntervalSince1970)
+            Persistence.backUp(file, to: file.deletingLastPathComponent()
+                .appendingPathComponent("library.unreadable-\(stamp).json"))
         }
     }
 
@@ -212,6 +219,7 @@ final class LibraryStore: ObservableObject {
     }
 
     func clearLibrary() {
+        Persistence.backUp(Persistence.libraryFile, to: Persistence.libraryBackupFile)
         cancelVibeAnalysis()
         cancelMusicBrainzLookup()
         failedAnalysisIds = []

@@ -11,6 +11,7 @@ import SwiftUI
 struct PreviewBar: View {
     @EnvironmentObject var previewStore: PreviewStore
     @EnvironmentObject var library: LibraryStore
+    @EnvironmentObject var setlist: SetlistStore
     @StateObject private var player = AudioPlayerService()
     @State private var peaks: [Float] = []
     @State private var bands: BandWaveform?
@@ -28,6 +29,7 @@ struct PreviewBar: View {
     @AppStorage(Prefs.previewStart) private var previewStart: PreviewStart = .beginning
     @AppStorage(Prefs.playerStyle) private var style: PlayerStyle = .compact
     @AppStorage(Prefs.deckZoomBars) private var zoomBars = 16
+    @AppStorage(Prefs.minBlendBars) private var minBlendBars = 4
 
     var body: some View {
         Group {
@@ -71,13 +73,14 @@ struct PreviewBar: View {
         let deck = style == .deck
         let amount = deckAmount
         let grid = BeatGrid(phrases: track.phrases, bpm: track.bpm)
+        let mix = mixPins(for: track)
         return VStack(spacing: 0) {
             HStack(spacing: 14) {
                 playButton
                 TrackArt(track: track, size: 44, glow: player.isPlaying, embedded: true)
                 titleBlock(track).frame(width: 200, alignment: .leading)
                 ZStack {
-                    compactWaveform(track)
+                    compactWaveform(track, mix: mix)
                         .opacity(Double(max(0, 1 - amount * 2)))
                         .allowsHitTesting(!deck)
                     HStack {
@@ -88,6 +91,7 @@ struct PreviewBar: View {
                             Text("-" + timeString(max(0, player.duration - player.currentTime)))
                                 .font(.system(size: 11).monospacedDigit())
                                 .foregroundStyle(.secondary)
+                            mixCountdown(mix)
                         }
                     }
                     .opacity(Double(max(0, amount * 2 - 1)))
@@ -101,7 +105,7 @@ struct PreviewBar: View {
                 styleToggle
                 closeButton
             }
-            deckSection(track, grid: grid, visible: deck)
+            deckSection(track, grid: grid, mix: mix, visible: deck)
                 .frame(height: Self.deckHeight)
                 .padding(.top, 10)
                 .frame(height: (Self.deckHeight + 10) * amount, alignment: .top)
@@ -134,7 +138,7 @@ struct PreviewBar: View {
         }
     }
 
-    private func compactWaveform(_ track: Track) -> some View {
+    private func compactWaveform(_ track: Track, mix: MixPins?) -> some View {
         VStack(spacing: 4) {
             Group {
                 if let error = player.loadError {
@@ -149,6 +153,7 @@ struct PreviewBar: View {
                             onSeek: { fraction in player.seek(to: fraction * player.duration) }
                         )
                     }
+                    .overlay { MixPinsOverlay(pins: mix, duration: player.duration) }
                     .transition(.opacity)
                 }
             }
@@ -157,11 +162,11 @@ struct PreviewBar: View {
             if let phrases = track.phrases, !phrases.isEmpty, player.loadError == nil {
                 PhraseStripView(phrases: phrases, duration: player.duration).frame(height: 5)
             }
-            timeRow
+            timeRow(mix)
         }
     }
 
-    private func deckSection(_ track: Track, grid: BeatGrid?, visible: Bool) -> some View {
+    private func deckSection(_ track: Track, grid: BeatGrid?, mix: MixPins?, visible: Bool) -> some View {
         let windowSeconds = Double(zoomBars * 4) * (grid?.secondsPerBeat ?? 0.48)
         return VStack(spacing: 8) {
             if let error = player.loadError {
@@ -178,6 +183,7 @@ struct PreviewBar: View {
                             onSeek: { player.seek(to: $0) }
                         )
                     }
+                    .overlay { MixPinsOverlay(pins: mix, duration: player.duration) }
                     .frame(height: 30)
                     if let phrases = track.phrases, !phrases.isEmpty {
                         PhraseStripView(phrases: phrases, duration: player.duration).frame(height: 4)
@@ -188,6 +194,7 @@ struct PreviewBar: View {
                         bands: bands,
                         grid: grid,
                         phrases: track.phrases ?? [],
+                        mix: mix,
                         duration: player.duration,
                         // Hidden (minimized): stop redrawing every frame.
                         isPlaying: player.isPlaying && visible,
@@ -242,9 +249,11 @@ struct PreviewBar: View {
         .transition(.opacity)
     }
 
-    private var timeRow: some View {
+    private func timeRow(_ mix: MixPins?) -> some View {
         HStack {
             Text(timeString(player.currentTime))
+            Spacer()
+            mixCountdown(mix)
             Spacer()
             Text("-" + timeString(max(0, player.duration - player.currentTime)))
         }
@@ -285,6 +294,48 @@ struct PreviewBar: View {
         }
         .buttonStyle(.plain)
         .help("Close the player")
+    }
+
+    // MARK: - Set context
+
+    /// Mix points for the playing track when it's in the open set: where
+    /// the next track comes in, and how long the previous one is still
+    /// playing over the start of this one.
+    private func mixPins(for track: Track) -> MixPins? {
+        let entries = setlist.entries
+        guard let i = entries.firstIndex(where: { $0.track.id == track.id }) else { return nil }
+        var pins = MixPins()
+        if i + 1 < entries.count {
+            let next = library.latest(entries[i + 1].track)
+            let point = SetTimeline.mixPoint(from: track, to: next, minBlendBars: minBlendBars)
+            pins.mixOut = point.time
+            pins.estimated = point.estimated
+            pins.nextTitle = next.title
+        }
+        if i > 0 {
+            let previous = library.latest(entries[i - 1].track)
+            let point = SetTimeline.mixPoint(from: previous, to: track, minBlendBars: minBlendBars)
+            pins.overlapEnd = SetTimeline.overlapEnd(from: previous, mixOut: point.time, into: track)
+        }
+        return pins.mixOut == nil && pins.overlapEnd == nil ? nil : pins
+    }
+
+    /// "Next in 1:23", counting down to the mix point.
+    @ViewBuilder
+    private func mixCountdown(_ mix: MixPins?) -> some View {
+        if let out = mix?.mixOut, player.loadError == nil {
+            let left = out - player.currentTime
+            Group {
+                if left > 0 {
+                    Text("Next in \(timeString(left))")
+                } else if player.currentTime < player.duration {
+                    Text("Mix now")
+                }
+            }
+            .font(.system(size: 10, weight: .semibold).monospacedDigit())
+            .foregroundStyle(Theme.accent)
+            .help("\(mix?.estimated == true ? "About when" : "When") to bring in \(mix?.nextTitle ?? "the next track"): \(timeString(out)) into this track")
+        }
     }
 
     // MARK: - Loading
@@ -350,5 +401,53 @@ private struct PlayheadTimeline<Content: View>: View {
                 content(player.isPlaying ? player.timeNow() : player.currentTime)
             }
         }
+    }
+}
+
+/// Where the playing track meets its neighbours in the open set.
+struct MixPins: Equatable {
+    /// Seconds into this track where the next one comes in.
+    var mixOut: Double?
+    var estimated = false
+    var nextTitle: String?
+    /// Seconds into this track until the previous one has finished.
+    var overlapEnd: Double?
+}
+
+/// Pins on a whole-track waveform: the blend from the previous track at
+/// the start, and the mix-out point with the blend into the next track
+/// shaded to the end.
+struct MixPinsOverlay: View {
+    let pins: MixPins?
+    let duration: Double
+
+    var body: some View {
+        Canvas { context, size in
+            guard let pins, duration > 0 else { return }
+            func x(_ t: Double) -> CGFloat { CGFloat(min(1, max(0, t / duration))) * size.width }
+            if let end = pins.overlapEnd, end > 0 {
+                context.fill(Path(CGRect(x: 0, y: 0, width: x(end), height: size.height)),
+                             with: .color(.white.opacity(0.07)))
+                var line = Path()
+                line.move(to: CGPoint(x: x(end), y: 0)); line.addLine(to: CGPoint(x: x(end), y: size.height))
+                context.stroke(line, with: .color(.white.opacity(0.45)),
+                               style: StrokeStyle(lineWidth: 1, dash: [2, 2]))
+            }
+            if let out = pins.mixOut {
+                let px = x(out)
+                context.fill(Path(CGRect(x: px, y: 0, width: size.width - px, height: size.height)),
+                             with: .color(Theme.accent.opacity(0.16)))
+                var line = Path()
+                line.move(to: CGPoint(x: px, y: 0)); line.addLine(to: CGPoint(x: px, y: size.height))
+                context.stroke(line, with: .color(Theme.accent), lineWidth: 1.5)
+                var flag = Path()
+                flag.move(to: CGPoint(x: px, y: 0))
+                flag.addLine(to: CGPoint(x: px + 6, y: 0))
+                flag.addLine(to: CGPoint(x: px, y: 6))
+                flag.closeSubpath()
+                context.fill(flag, with: .color(Theme.accent))
+            }
+        }
+        .allowsHitTesting(false)
     }
 }

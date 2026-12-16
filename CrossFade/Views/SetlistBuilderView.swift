@@ -27,7 +27,9 @@ struct SetlistBuilderView: View {
                     Text("Double-click or drag tracks in from the Library. Crossfade scores every transition and lines mixes up on phrases.")
                 }
             } else {
-                SetOverviewView(tracks: setlist.entries.map { library.latest($0.track) })
+                let tracks = setlist.entries.map { library.latest($0.track) }
+                let timeline = SetTimeline(tracks: tracks, minBlendBars: minBlendBars)
+                SetOverviewView(tracks: tracks, timeline: timeline)
                     .padding(.horizontal, 12)
                     .padding(.top, 10)
                     .padding(.bottom, 4)
@@ -44,6 +46,9 @@ struct SetlistBuilderView: View {
                                 ? library.latest(setlist.entries[index - 1].track).transition(to: library.latest(entry.track))
                                 : nil,
                             isFirst: index == 0,
+                            setTime: timeline.slots[index].start,
+                            estimatedMixIn: index > 0 && timeline.slots[index - 1].estimated
+                                ? timeline.slots[index - 1].mixOut : nil,
                             mixPlan: index > 0 && showMixPlans
                                 ? MixPlan.plan(
                                     from: library.latest(setlist.entries[index - 1].track),
@@ -170,7 +175,11 @@ struct SetlistBuilderView: View {
                 }
                 .help("Set statistics")
                 .popover(isPresented: $showingStats) {
-                    SetStatsView(entries: setlist.entries)
+                    SetStatsView(entries: setlist.entries.map { entry in
+                        var updated = entry
+                        updated.track = library.latest(entry.track)
+                        return updated
+                    })
                 }
             }
             ToolbarItem {
@@ -268,12 +277,16 @@ struct SetlistRow: View {
     var energy: Double? = nil
     let transitionFromPrevious: TransitionScore?
     var isFirst = false
+    /// When this track comes in, in seconds into the set.
+    var setTime: Double? = nil
+    /// Bar-count guess for the mix point when there's no phrase plan.
+    var estimatedMixIn: Double? = nil
     var mixPlan: MixPlan? = nil
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             if !isFirst {
-                TransitionConnector(score: transitionFromPrevious, plan: mixPlan)
+                TransitionConnector(score: transitionFromPrevious, plan: mixPlan, estimatedMixIn: estimatedMixIn)
             }
             HStack(spacing: 10) {
                 Group {
@@ -309,6 +322,13 @@ struct SetlistRow: View {
                         .foregroundStyle(Theme.accent)
                         .help("Pinned - Auto-Sequence keeps it in this position")
                 }
+                if let setTime {
+                    Text(formatSetTime(setTime))
+                        .font(.system(size: 10.5).monospacedDigit())
+                        .foregroundStyle(.tertiary)
+                        .frame(minWidth: 44, alignment: .trailing)
+                        .help("Comes in \(formatSetTime(setTime)) into the set")
+                }
                 EnergyMeter(energy: energy)
                 BPMLabel(bpm: entry.track.bpm)
                 KeyBadge(key: entry.track.key)
@@ -326,6 +346,7 @@ struct SetlistRow: View {
 struct TransitionConnector: View {
     let score: TransitionScore?
     let plan: MixPlan?
+    var estimatedMixIn: Double? = nil
 
     private var label: String { score?.qualityLabel ?? "Unscored" }
     private var color: Color { score == nil ? Color.secondary : Theme.qualityColor(label) }
@@ -357,6 +378,11 @@ struct TransitionConnector: View {
                         Text("in at \(formatTime(plan.startInA))")
                             .foregroundStyle(.primary)
                         Text(plan.blendBars > 0 ? "\(plan.blendBars)-bar blend" : "quick swap")
+                    } else if let estimatedMixIn {
+                        Text("·").foregroundStyle(.quaternary)
+                        Image(systemName: "arrow.triangle.merge")
+                        Text("in at ~\(formatTime(estimatedMixIn))")
+                            .help("No phrase analysis on these tracks - estimated as 32 bars from the end")
                     }
                 }
                 .font(.system(size: 10.5).monospacedDigit())
@@ -402,11 +428,14 @@ struct TransitionConnector: View {
 /// Whole-set summary: running time, BPM range, and the energy curve.
 struct SetOverviewView: View {
     let tracks: [Track]
+    let timeline: SetTimeline
 
     var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
         HStack(spacing: 16) {
             stat("Tracks", "\(tracks.count)")
-            stat("Length", lengthText)
+            stat("Est. Set Time", formatSetLength(timeline.length))
+                .help(timeline.breakdown)
             stat("BPM", bpmText)
             VStack(alignment: .leading, spacing: 3) {
                 SectionLabel(title: "Energy")
@@ -414,6 +443,14 @@ struct SetOverviewView: View {
                     .frame(height: 30)
             }
             .frame(maxWidth: .infinity)
+        }
+            if tracks.count > 1 {
+                Text(timeline.breakdown)
+                    .font(.system(size: 10).monospacedDigit())
+                    .foregroundStyle(.tertiary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+            }
         }
         .panel(padding: 10)
     }
@@ -425,13 +462,6 @@ struct SetOverviewView: View {
                 .font(.system(size: 15, weight: .semibold).monospacedDigit())
         }
         .fixedSize()
-    }
-
-    private var lengthText: String {
-        let total = tracks.compactMap(\.durationSeconds).reduce(0, +)
-        guard total > 0 else { return "—" }
-        let minutes = Int(total / 60)
-        return minutes >= 60 ? "\(minutes / 60)h \(minutes % 60)m" : "\(minutes)m"
     }
 
     private var bpmText: String {

@@ -67,6 +67,7 @@ struct ScrollingWaveformView: View {
     let bands: BandWaveform?
     let grid: BeatGrid?
     let phrases: [Phrase]
+    var mix: MixPins? = nil
     let duration: Double
     let isPlaying: Bool
     /// Published time (used when paused, so seeks redraw).
@@ -222,6 +223,39 @@ struct ScrollingWaveformView: View {
                     }
                 }
                 beat += 1
+            }
+        }
+
+        // Mix points from the open set: the next track's entry, and where
+        // the previous track has finished.
+        if let mix {
+            let startTime = now - Double(center) * spp
+            let endTime = now + Double(size.width - center) * spp
+            func x(_ t: Double) -> CGFloat { center + CGFloat((t - now) / spp) }
+            if let end = mix.overlapEnd, end > startTime {
+                let right = min(size.width, x(end))
+                context.fill(Path(CGRect(x: 0, y: 0, width: max(0, right), height: size.height)),
+                             with: .color(.white.opacity(0.06)))
+                if end < endTime {
+                    var line = Path()
+                    line.move(to: CGPoint(x: right, y: 0)); line.addLine(to: CGPoint(x: right, y: size.height))
+                    context.stroke(line, with: .color(.white.opacity(0.5)), style: StrokeStyle(lineWidth: 1, dash: [3, 3]))
+                    context.draw(Text("PREV OUT").font(.system(size: 8, weight: .heavy)).foregroundStyle(.white.opacity(0.6)),
+                                 at: CGPoint(x: right - 4, y: size.height - 8), anchor: .trailing)
+                }
+            }
+            if let out = mix.mixOut, out < endTime {
+                let left = max(0, x(out))
+                context.fill(Path(CGRect(x: left, y: 0, width: size.width - left, height: size.height)),
+                             with: .color(Theme.accent.opacity(0.13)))
+                if out > startTime {
+                    var line = Path()
+                    line.move(to: CGPoint(x: left, y: 0)); line.addLine(to: CGPoint(x: left, y: size.height))
+                    context.stroke(line, with: .color(Theme.accent), lineWidth: 2)
+                    let label = "MIX ▸ " + (mix.nextTitle ?? "next")
+                    context.draw(Text(label).font(.system(size: 9, weight: .heavy)).foregroundStyle(Theme.accent),
+                                 at: CGPoint(x: left + 5, y: size.height - 8), anchor: .leading)
+                }
             }
         }
 

@@ -9,9 +9,10 @@ struct SetStatsView: View {
 
     private var tracks: [Track] { entries.map { $0.track } }
 
-    private var totalDuration: TimeInterval {
-        tracks.reduce(0) { $0 + ($1.durationSeconds ?? 0) }
-    }
+    @AppStorage(Prefs.minBlendBars) private var minBlendBars = 4
+
+    /// Mixed on each transition's mix point, not end to end.
+    private var timeline: SetTimeline { SetTimeline(tracks: tracks, minBlendBars: minBlendBars) }
 
     private var bpms: [Double] { tracks.compactMap { $0.bpm } }
 
@@ -39,7 +40,8 @@ struct SetStatsView: View {
             } else {
                 HStack(spacing: 20) {
                     StatBlock(label: "Tracks", value: "\(entries.count)")
-                    StatBlock(label: "Duration", value: durationString(totalDuration))
+                    StatBlock(label: "Est. Set Time", value: formatSetLength(timeline.length))
+                        .help(timeline.breakdown)
                     if let avg = average(bpms) {
                         StatBlock(label: "Avg BPM", value: String(format: "%.0f", avg))
                     }
@@ -73,12 +75,6 @@ struct SetStatsView: View {
         return values.reduce(0, +) / Double(values.count)
     }
 
-    private func durationString(_ seconds: TimeInterval) -> String {
-        let total = Int(seconds)
-        let hours = total / 3600
-        let minutes = (total % 3600) / 60
-        return hours > 0 ? "\(hours)h \(minutes)m" : "\(minutes)m"
-    }
 }
 
 private struct StatBlock: View {
